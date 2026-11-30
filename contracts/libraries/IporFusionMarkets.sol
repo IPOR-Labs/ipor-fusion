@@ -425,7 +425,10 @@ library IporFusionMarkets {
     uint256 public constant RESERVE_VAULT = 61;
 
     /// @dev Reserve vault boost market, used in the member vaults. It reads the transient valuation boost that the
-    ///      reserve vault sets while exiting at a loss, so that the reserve vault gets its recorded principal back.
+    ///      reserve vault sets whenever its whole position in the member vault is worth less than its whole recorded
+    ///      principal, so that the reserve vault gets its recorded principal back. Because PlasmaVault rounds shares
+    ///      down, this is almost every exit, including flat ones. Every member vault therefore needs this market and
+    ///      the reserve vault's update role, not only vaults that are expected to lose value.
     /// @dev Substrates: reserve vault addresses as bytes32 (PlasmaVaultConfigLib).
     /// @dev Fuses: ReserveVaultBoostBalanceFuse only. Market 62 has no action fuse and must not have dependency graph
     ///      edges.
