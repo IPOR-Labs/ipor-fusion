@@ -507,6 +507,12 @@ library IporFusionMarkets {
     /// @dev Meta Morpho Market 10
     uint256 public constant META_MORPHO_0010 = 200_010;
 
+    /// @dev Lotus market (third-party range 400_001-400_999) - supply, collateral and borrow positions in the tranches
+    ///      of Lotus, a tranched lending protocol
+    /// @dev Substrate type: (Lotus market Id, tranche index, roles) grant, encoded as two bytes32 words
+    /// @dev Substrate values: [lotusId, roles << 248 | trancheIndex]; roles bitmap SUPPLY = 1, COLLATERAL = 2, BORROW = 4
+    uint256 public constant LOTUS = 400_107;
+
     /// @dev Merkl rewards market - gates which received reward tokens MerklClaimWrapperFuse may forward
     /// @dev Substrate type: substrate-as-asset (the final reward token addresses granted to this market)
     /// @dev Substrate values: reward token addresses allowed to be forwarded to the RewardsClaimManager
