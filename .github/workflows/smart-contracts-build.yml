@@ -123,6 +123,19 @@ jobs:
               uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf
               with:
                   version: ${{ inputs.foundry-version }}
+                  # RPC cache is handled by the explicit restore/save steps below
+                  cache: false
+
+            - name: Restore Foundry RPC cache
+              if: inputs.test-enabled
+              id: foundry-rpc-cache
+              # from tag: v6.1.0
+              uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+              with:
+                  path: ~/.foundry/cache/rpc
+                  key: ${{ runner.os }}-foundry-rpc-${{ hashFiles('contracts/**/*.sol', 'test/**/*.sol') }}
+                  restore-keys: |
+                      ${{ runner.os }}-foundry-rpc-
 
             - name: Install
               run: npm install
@@ -154,6 +167,15 @@ jobs:
               run: |
                   forge test ${{ inputs.test-options }} -vvv
               id: test
+
+            - name: Save Foundry RPC cache
+              # always(): keep fork data fetched by a failed test run, so the re-run does not hit RPC nodes again
+              if: always() && inputs.test-enabled && steps.foundry-rpc-cache.outputs.cache-hit != 'true'
+              # from tag: v6.1.0
+              uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+              with:
+                  path: ~/.foundry/cache/rpc
+                  key: ${{ steps.foundry-rpc-cache.outputs.cache-primary-key }}
 
             - name: Solhit
               if: inputs.solhint-enabled
