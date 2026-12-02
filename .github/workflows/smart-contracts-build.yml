@@ -17,12 +17,20 @@ on:
                 required: true
             HOODI_PROVIDER_URL:
                 required: true
+            HYPEREVM_PROVIDER_URL:
+                required: true
 
         inputs:
             node-version:
                 description: "Node.js version"
                 type: string
-                default: 20.17.0
+                default: 26.13.1
+                required: false
+
+            foundry-version:
+                description: "Foundry version"
+                type: string
+                default: v1.9.0
                 required: false
 
             build-enabled:
@@ -84,37 +92,37 @@ jobs:
         steps:
             - name: Checkout
               if: github.event_name != 'pull_request' && github.event_name != 'pull_request_target'
-              # from tag: v4.2.2
-              uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+              # from tag: v7.0.1
+              uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
               with:
                   submodules: recursive
 
             - name: Checkout merged PR
               if: github.event_name == 'pull_request' || github.event_name == 'pull_request_target'
-              # from tag: v4.2.2
-              uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+              # from tag: v7.0.1
+              uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
               with:
                   submodules: recursive
                   ref: refs/pull/${{ github.event.pull_request.number }}/merge
 
             - name: Setup Node.js
-              # from tag: v4.2.0
-              uses: actions/setup-node@1d0ff469b7ec7b3cb9d8673fde0c81c44821de2a
+              # from tag: v7.1.0
+              uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
               with:
                   node-version: ${{ inputs.node-version }}
 
             - name: Setup node_modules cache
-              # from tag: v4.2.2
+              # from tag: v6.1.0
               uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
               with:
                   path: "**/node_modules"
                   key: ${{ runner.os }}-modules-${{ hashFiles('**/package-lock.json') }}
 
             - name: Setup Foundry
-              # from tag: v1.9.1
-              uses: foundry-rs/foundry-toolchain@908c540300062bd5a7e473851cdb4282204cee09
+              # from tag: v1.9.2
+              uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf
               with:
-                  version: stable
+                  version: ${{ inputs.foundry-version }}
 
             - name: Install
               run: npm install
@@ -142,6 +150,7 @@ jobs:
                   INK_PROVIDER_URL: ${{ secrets.INK_PROVIDER_URL }}
                   SEPOLIA_PROVIDER_URL: ${{ secrets.SEPOLIA_PROVIDER_URL }}
                   HOODI_PROVIDER_URL: ${{ secrets.HOODI_PROVIDER_URL }}
+                  HYPEREVM_PROVIDER_URL: ${{ secrets.HYPEREVM_PROVIDER_URL }}
               run: |
                   forge test ${{ inputs.test-options }} -vvv
               id: test

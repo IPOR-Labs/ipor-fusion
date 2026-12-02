@@ -435,13 +435,30 @@ library IporFusionMarkets {
     /// @dev See contracts/fuses/reserve_vault/README.md.
     uint256 public constant RESERVE_VAULT_BOOST = 62;
 
+    /// @dev Hyperlend core pool (Aave V3 fork on HyperEVM, POOL_REVISION 10), looped long positions with a USD
+    ///      stable debt against a HYPE-type collateral.
+    /// @dev Substrate layout (bytes32 words):
+    ///      - Asset: plain address word, bytes32(uint256(uint160(asset))), bits 255..160 are zero.
+    ///      - MaxLtv: tag 0x01 in bits 255..248, zeros in bits 247..64, the cap in WAD in bits 63..0 (1e18 = 100%).
+    ///      Unknown tags (>= 0x02), the zero word and a tag-0x00 word with non-zero bits 247..160 are ignored by
+    ///      valuation and grant nothing. Effective cap = min(constructor MAX_LTV, lowest canonical MaxLtv);
+    ///      a missing MaxLtv substrate means the constructor MAX_LTV only.
+    /// @dev Fuses of the family (contracts/fuses/hyperlend): HyperlendSupplyFuse, HyperlendBorrowFuse,
+    ///      HyperlendCollateralFuse, HyperlendRepayWithATokensFuse and HyperlendBalanceFuse.
+    /// @dev The Hyperlend PoolAddressesProvider (HyperEVM: 0x72c98246a98bFe64022a3190e7710E157497170C) is passed
+    ///      in the fuse constructor, it is not a substrate.
+    /// @dev A vault that uses Hyperlend needs the dependency edge HYPERLEND (63) -> ERC20_VAULT_BALANCE (7) and WHYPE granted
+    ///      as a substrate of ERC20_VAULT_BALANCE (7), otherwise WHYPE withdrawn from or borrowed on Hyperlend leaves market 63
+    ///      and appears nowhere in NAV, see contracts/fuses/hyperlend/README.md.
+    uint256 public constant HYPERLEND = 63;
+
     /// @dev Market 1 for ERC4626 Vault
     uint256 public constant ERC4626_0001 = 100_001;
 
     /// @dev Market 2 for ERC4626 Vault
     uint256 public constant ERC4626_0002 = 100_002;
 
-    /// @dev Market 3 for ERC4626 Vaultś
+    /// @dev Market 3 for ERC4626 Vault
     uint256 public constant ERC4626_0003 = 100_003;
 
     /// @dev Market 4 for ERC4626 Vault

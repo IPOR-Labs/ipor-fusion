@@ -1,8 +1,8 @@
 {
     "name": "ipor-fusion",
     "engines": {
-        "npm": "10.8.2",
-        "node": "20.17.0"
+        "npm": "11.20.0",
+        "node": "26.13.1"
     },
     "devDependencies": {
         "dotenv": "17.3.1",

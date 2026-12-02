@@ -73,8 +73,8 @@ jobs:
 
       - name: Slack status start
         id: slack-status
-        # from tag: v2-ipor-v1
-        uses: IPOR-Labs/github-action-slack-notify-build@5d45bafed9eff565533d3162564a840e4a9745a3
+        # from tag: v2-ipor-v4
+        uses: IPOR-Labs/github-action-slack-notify-build@62a86fcc23ad9473bacf61e0a0f3467178c4af7c
         with:
           channel: ${{ inputs.status-slack-channel-name }}
           status: STARTING

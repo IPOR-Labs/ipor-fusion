@@ -6,6 +6,19 @@ IPOR Fusion is a yield optimization framework for automated execution of smart a
 time and effort. It is an unopinionated and customizable infrastructure fund managers can use to deploy assets on-chain
 while implementing custom algorithms off-chain.
 
+## Documentation and tools
+
+- [Documentation](https://ipor.io/docs): vaults, fuses, roles and the developer guide.
+- [Index for AI agents](https://ipor.io/llms.txt): the docs, SDK and MCP in one file.
+- [Deployed addresses](https://github.com/IPOR-Labs/ipor-abi): addresses and ABIs per chain
+  (start at `mainnet/mainnet-<chain>-fusion/addresses.json`; see also the
+  [addresses page](https://ipor.io/docs/build-on-fusion/developer-guide/addresses)).
+- [Python SDK and CLI](https://github.com/IPOR-Labs/ipor-fusion.py) (`pip install ipor-fusion`).
+- [MCP server](https://ipor.io/docs/build-on-fusion/developer-guide/mcp): read-only vault data for
+  AI agents at `https://mcp.ipor.io/mcp`.
+- [Fusion Vault Launchpad](https://github.com/IPOR-Labs/fusion-vault-launchpad): deploy a vault from
+  a JSON specification with an AI agent.
+
 ## Technical Overview
 
 More technical information can be found
@@ -45,6 +58,7 @@ An example `.env` file is in [.env.example](./.env.example). Copy this file to `
 - `TAC_PROVIDER_URL` - TAC provider URL
 - `INK_PROVIDER_URL` - Ink provider URL
 - `HOODI_PROVIDER_URL` - Hoodi testnet provider URL
+- `HYPEREVM_PROVIDER_URL` - HyperEVM provider URL
 
 Test smart contracts using:
 
@@ -57,7 +71,7 @@ forge test -vvv --ffi
 ### requirements
 
 - Python 3.11.6
-- Node.js 20.17.0
+- Node.js 26.13.1
 
 ### install pre-commit
 
@@ -78,3 +92,4 @@ This repository includes several GitHub Actions workflows located in `.github/wo
 ## License
 
 For more details, see the [LICENSE](./LICENSE) file.
+
