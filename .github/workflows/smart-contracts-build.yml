@@ -17,6 +17,8 @@ on:
                 required: true
             HOODI_PROVIDER_URL:
                 required: true
+            HYPEREVM_PROVIDER_URL:
+                required: true
 
         inputs:
             node-version:
@@ -142,6 +144,7 @@ jobs:
                   INK_PROVIDER_URL: ${{ secrets.INK_PROVIDER_URL }}
                   SEPOLIA_PROVIDER_URL: ${{ secrets.SEPOLIA_PROVIDER_URL }}
                   HOODI_PROVIDER_URL: ${{ secrets.HOODI_PROVIDER_URL }}
+                  HYPEREVM_PROVIDER_URL: ${{ secrets.HYPEREVM_PROVIDER_URL }}
               run: |
                   forge test ${{ inputs.test-options }} -vvv
               id: test

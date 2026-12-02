@@ -23,6 +23,7 @@ jobs:
             INK_PROVIDER_URL: ${{ secrets.INK_PROVIDER_URL }}
             SEPOLIA_PROVIDER_URL: ${{ secrets.SEPOLIA_PROVIDER_URL }}
             HOODI_PROVIDER_URL: ${{ secrets.HOODI_PROVIDER_URL }}
+            HYPEREVM_PROVIDER_URL: ${{ secrets.HYPEREVM_PROVIDER_URL }}
         with:
             sizes-enabled: false
             sizes-options: "--skip test --skip script"
