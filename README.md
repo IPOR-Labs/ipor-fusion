@@ -44,6 +44,7 @@ Fork tests read RPC URLs from a `.env` file. The required variables are listed i
 - `BASE_PROVIDER_URL` - Base provider URL
 - `TAC_PROVIDER_URL` - TAC provider URL
 - `INK_PROVIDER_URL` - Ink provider URL
+- `HOODI_PROVIDER_URL` - Hoodi testnet provider URL
 
 Test smart contracts using:
 
