@@ -351,8 +351,11 @@ library FuseTypes {
 
     // Fuse id 115 is reserved: it was HyperCoreSettlementFuse (removed in IL-8543) and must not be reused.
 
+    uint16 public constant HYPERCORE_MULTI_MARKET_ORDER_FUSE_ID = 116;
+    string public constant HYPERCORE_MULTI_MARKET_ORDER_FUSE_NAME = "HyperCoreMultiMarketOrderFuse";
+
     function getAllFuseIds() internal pure returns (uint16[] memory) {
-        uint16[] memory fuseIds = new uint16[](114);
+        uint16[] memory fuseIds = new uint16[](115);
         fuseIds[0] = AAVE_V2_BALANCE_FUSE_ID;
         fuseIds[1] = AAVE_V2_SUPPLY_FUSE_ID;
         fuseIds[2] = AAVE_V3_BALANCE_FUSE_ID;
@@ -467,11 +470,12 @@ library FuseTypes {
         fuseIds[111] = HYPERCORE_CANCEL_FUSE_ID;
         fuseIds[112] = HYPERCORE_BUILDER_FEE_FUSE_ID;
         fuseIds[113] = HYPERCORE_BALANCE_FUSE_ID;
+        fuseIds[114] = HYPERCORE_MULTI_MARKET_ORDER_FUSE_ID;
         return fuseIds;
     }
 
     function getAllFuseNames() internal pure returns (string[] memory) {
-        string[] memory fuseNames = new string[](114);
+        string[] memory fuseNames = new string[](115);
         fuseNames[0] = AAVE_V2_BALANCE_FUSE_NAME;
         fuseNames[1] = AAVE_V2_SUPPLY_FUSE_NAME;
         fuseNames[2] = AAVE_V3_BALANCE_FUSE_NAME;
@@ -586,6 +590,7 @@ library FuseTypes {
         fuseNames[111] = HYPERCORE_CANCEL_FUSE_NAME;
         fuseNames[112] = HYPERCORE_BUILDER_FEE_FUSE_NAME;
         fuseNames[113] = HYPERCORE_BALANCE_FUSE_NAME;
+        fuseNames[114] = HYPERCORE_MULTI_MARKET_ORDER_FUSE_NAME;
         return fuseNames;
     }
 }

@@ -24,7 +24,13 @@ on:
             node-version:
                 description: "Node.js version"
                 type: string
-                default: 20.17.0
+                default: 26.13.1
+                required: false
+
+            foundry-version:
+                description: "Foundry version"
+                type: string
+                default: v1.9.0
                 required: false
 
             build-enabled:
@@ -86,37 +92,50 @@ jobs:
         steps:
             - name: Checkout
               if: github.event_name != 'pull_request' && github.event_name != 'pull_request_target'
-              # from tag: v4.2.2
-              uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+              # from tag: v7.0.1
+              uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
               with:
                   submodules: recursive
 
             - name: Checkout merged PR
               if: github.event_name == 'pull_request' || github.event_name == 'pull_request_target'
-              # from tag: v4.2.2
-              uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+              # from tag: v7.0.1
+              uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
               with:
                   submodules: recursive
                   ref: refs/pull/${{ github.event.pull_request.number }}/merge
 
             - name: Setup Node.js
-              # from tag: v4.2.0
-              uses: actions/setup-node@1d0ff469b7ec7b3cb9d8673fde0c81c44821de2a
+              # from tag: v7.1.0
+              uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
               with:
                   node-version: ${{ inputs.node-version }}
 
             - name: Setup node_modules cache
-              # from tag: v4.2.2
+              # from tag: v6.1.0
               uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
               with:
                   path: "**/node_modules"
                   key: ${{ runner.os }}-modules-${{ hashFiles('**/package-lock.json') }}
 
             - name: Setup Foundry
-              # from tag: v1.9.1
-              uses: foundry-rs/foundry-toolchain@908c540300062bd5a7e473851cdb4282204cee09
+              # from tag: v1.9.2
+              uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf
               with:
-                  version: stable
+                  version: ${{ inputs.foundry-version }}
+                  # RPC cache is handled by the explicit restore/save steps below
+                  cache: false
+
+            - name: Restore Foundry RPC cache
+              if: inputs.test-enabled
+              id: foundry-rpc-cache
+              # from tag: v6.1.0
+              uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+              with:
+                  path: ~/.foundry/cache/rpc
+                  key: ${{ runner.os }}-foundry-rpc-${{ hashFiles('contracts/**/*.sol', 'test/**/*.sol') }}
+                  restore-keys: |
+                      ${{ runner.os }}-foundry-rpc-
 
             - name: Install
               run: npm install
@@ -148,6 +167,15 @@ jobs:
               run: |
                   forge test ${{ inputs.test-options }} -vvv
               id: test
+
+            - name: Save Foundry RPC cache
+              # always(): keep fork data fetched by a failed test run, so the re-run does not hit RPC nodes again
+              if: always() && inputs.test-enabled && steps.foundry-rpc-cache.outputs.cache-hit != 'true'
+              # from tag: v6.1.0
+              uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+              with:
+                  path: ~/.foundry/cache/rpc
+                  key: ${{ steps.foundry-rpc-cache.outputs.cache-primary-key }}
 
             - name: Solhit
               if: inputs.solhint-enabled
