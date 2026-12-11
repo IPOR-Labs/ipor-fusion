@@ -548,6 +548,19 @@ library IporFusionMarkets {
     /// @dev Substrate values: [lotusId, roles << 248 | trancheIndex]; roles bitmap SUPPLY = 1, COLLATERAL = 2, BORROW = 4
     uint256 public constant LOTUS = 400_107;
 
+    /// @dev Lotus ERC4626 wrap market - wraps and unwraps a Lotus carry vault's loan token, itself an ERC4626 vault.
+    ///      Fuses: Erc4626SupplyFuse with ZeroBalanceFuse, since ERC20_VAULT_BALANCE values the loan token held
+    /// @dev Substrate type: substrate-as-asset (ERC4626 vault address)
+    /// @dev Substrate values: the loan token address
+    uint256 public constant LOTUS_ERC4626_WRAP = 400_108;
+
+    /// @dev Lotus ERC4626 yield market - ERC4626 vaults a Lotus carry vault supplies its loan token into.
+    ///      Fuses: Erc4626SupplyFuse with ZeroBalanceFuse, since the vault's LOTUS balance fuse
+    ///      (LotusCarryTradeBalanceFuse) values these shares
+    /// @dev Substrate type: substrate-as-asset (ERC4626 vault addresses)
+    /// @dev Substrate values: ERC4626 vault addresses
+    uint256 public constant LOTUS_ERC4626_YIELD = 400_109;
+
     /// @dev Merkl rewards market - gates which received reward tokens MerklClaimWrapperFuse may forward
     /// @dev Substrate type: substrate-as-asset (the final reward token addresses granted to this market)
     /// @dev Substrate values: reward token addresses allowed to be forwarded to the RewardsClaimManager
