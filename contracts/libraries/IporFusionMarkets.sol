@@ -424,14 +424,14 @@ library IporFusionMarkets {
     /// @dev See contracts/fuses/reserve_vault/README.md.
     uint256 public constant RESERVE_VAULT = 61;
 
-    /// @dev Reserve vault boost market, used in the member vaults. It reads the transient valuation boost that the
-    ///      reserve vault sets whenever its whole position in the member vault is worth less than its whole recorded
-    ///      principal, so that the reserve vault gets its recorded principal back. Because PlasmaVault rounds shares
-    ///      down, this is almost every exit, including flat ones. Every member vault therefore needs this market and
-    ///      the reserve vault's update role, not only vaults that are expected to lose value.
-    /// @dev Substrates: reserve vault addresses as bytes32 (PlasmaVaultConfigLib).
-    /// @dev Fuses: ReserveVaultBoostBalanceFuse only. Market 62 has no action fuse and must not have dependency graph
-    ///      edges.
+    /// @dev Reserve vault settlement market, used in the member vaults. The constant keeps its historical name from an
+    ///      earlier valuation mechanism; the market is now the list of the reserve vaults that the member vault settles.
+    ///      Its substrates are read by the settlement pre-hook of the member vault, which sets the shares of each
+    ///      listed reserve vault before every deposit and withdrawal so that they are worth the principal that reserve
+    ///      vault has lent. The market has no balance fuse, no action fuse and values nothing: the member vault only
+    ///      needs the substrates, and the reserve vault needs no market refresh role there.
+    /// @dev Substrates: reserve vault addresses as bytes32 (PlasmaVaultConfigLib), one canonical address word each.
+    /// @dev Fuses: none. Market 62 must not have dependency graph edges.
     /// @dev See contracts/fuses/reserve_vault/README.md.
     uint256 public constant RESERVE_VAULT_BOOST = 62;
 
@@ -451,6 +451,42 @@ library IporFusionMarkets {
     ///      as a substrate of ERC20_VAULT_BALANCE (7), otherwise WHYPE withdrawn from or borrowed on Hyperlend leaves market 63
     ///      and appears nowhere in NAV, see contracts/fuses/hyperlend/README.md.
     uint256 public constant HYPERLEND = 63;
+
+    // Market ID 64 is reserved for Venus core pool (IL-9833).
+
+    /// @dev Lista Lending market: supply, collateral, borrow and balance fuses on Lista's Moolah lending markets
+    ///      (a Morpho Blue fork on BNB Chain, core 0x8F73b65B4caAf64FBA2aF91cC5D4a2A1318E5D8C).
+    /// @dev Substrate type: bytes32 word, one of three kinds, parsed and encoded ONLY by ListaLendingSubstrateLib:
+    ///      - market word: Id of a Moolah market, keccak256(abi.encode(MarketParams)), as in Morpho market 14;
+    ///        grants supply/withdraw, repay, collateral withdrawal and pricing of supply and debt for that market
+    ///      - collateral word: byte 0x01 in bits 255..248, zeros in bits 247..160, collateral token address in bits 159..0;
+    ///        approves the token as collateral in every granted market whose collateralToken matches; without it there
+    ///        is no collateral deposit, borrow or collateral valuation
+    ///      - provider word: byte 0x02 in bits 255..248, zeros in bits 247..160, collateral provider address in bits 159..0;
+    ///        allows ListaLendingCollateralFuse to route collateral through that provider when Moolah registers one for the
+    ///        collateral token of the market (stage 2, for example slisBNB)
+    ///      A market word is recognised by the absence of both patterns; Ids come from keccak256, so a collision is negligible.
+    /// @dev Grant matrix: deposit, withdraw, repay and collateral withdrawal need the market word only; collateral deposit
+    ///      and borrow need the market word and the collateral word of the market's collateralToken; on a market where Moolah
+    ///      registers a collateral provider, collateral deposit and withdrawal also need that provider's word (0x02).
+    /// @dev Dependence graph: add a dependency edge LISTA_LENDING (65) -> ERC20_VAULT_BALANCE (7). Borrow, collateral withdrawal
+    ///      and withdraw return tokens to the vault, so the vault's ERC20 balance must be re-evaluated in the same execute.
+    /// @dev Balance fuse: ListaLendingBalanceFuse (per granted market: supply assets rounded down minus debt rounded up, in the loan token,
+    ///      plus collateral only when the market's collateral token has a collateral word; all converted to USD via the price oracle middleware;
+    ///      each market is floored at zero, so an underwater market contributes 0 and never reverts the refresh).
+    /// @dev Instant withdraw: ListaLendingSupplyFuse implements IFuseInstantWithdraw; params[0] is the amount, params[1] is the Moolah
+    ///      market Id. Add only markets whose loan token is the vault's underlying asset.
+    uint256 public constant LISTA_LENDING = 65;
+
+    /// @dev Lista Lending flash loan market, one need add dependence graph with balance of ERC20_VAULT_BALANCE
+    /// @dev Substrate type: substrate-as-asset (ERC20 token addresses granted for flash loans)
+    /// @dev Substrate values: token addresses allowed as the flash-loan asset on the Moolah core
+    /// @dev Balance fuse: ZeroBalanceFuse, the loan is repaid within the same execute, so no balance is held here;
+    ///      the market must still be registered with a balance fuse because every touched market is refreshed in execute
+    /// @dev Dependence graph: add a dependency edge LISTA_LENDING_FLASH_LOAN (66) -> ERC20_VAULT_BALANCE (7)
+    /// @dev Callback: register CallbackHandlerMoolah through updateCallbackHandler(handler, Moolah, 0x13a1a562),
+    ///      the selector of onMoolahFlashLoan(uint256,bytes)
+    uint256 public constant LISTA_LENDING_FLASH_LOAN = 66;
 
     /// @dev Market 1 for ERC4626 Vault
     uint256 public constant ERC4626_0001 = 100_001;

@@ -9,6 +9,7 @@ import {TypeConversionLib} from "../../libraries/TypeConversionLib.sol";
 import {Errors} from "../../libraries/errors/Errors.sol";
 import {TransientStorageLib} from "../../transient_storage/TransientStorageLib.sol";
 import {IFuseCommon} from "../IFuseCommon.sol";
+import {IHyperCorePendingSafeFuse} from "../../interfaces/IHyperCorePendingSafeFuse.sol";
 import {IHyperlendPool} from "./ext/IHyperlendPool.sol";
 import {IHyperlendPoolAddressesProvider} from "./ext/IHyperlendPoolAddressesProvider.sol";
 import {HyperlendPositionLib} from "./lib/HyperlendPositionLib.sol";
@@ -34,7 +35,7 @@ struct HyperlendBorrowFuseExitData {
 /// @dev Substrates in this fuse are the assets that are used in the Hyperlend protocol for a given MARKET_ID
 /// @dev Every borrow is followed by `HyperlendPositionLib.checkLtvCap`; repay is never blocked
 /// @author IPOR Labs
-contract HyperlendBorrowFuse is IFuseCommon {
+contract HyperlendBorrowFuse is IFuseCommon, IHyperCorePendingSafeFuse {
     using SafeERC20 for ERC20;
 
     /// @notice interest rate mode = 2 in Hyperlend means variable interest rate.
@@ -86,6 +87,16 @@ contract HyperlendBorrowFuse is IFuseCommon {
         MARKET_ID = marketId_;
         HYPERLEND_POOL_ADDRESSES_PROVIDER = poolAddressesProvider_;
         MAX_LTV = maxLtv_;
+    }
+
+    /// @inheritdoc IHyperCorePendingSafeFuse
+    /// @dev Answers `true` only for `exit` (repay). Repaying lowers the debt of the vault and cannot open or increase
+    ///      exposure. Every other selector answers `false`: `enter` borrows, which adds debt and moves borrowed funds
+    ///      out of the pool (it shares its selector with `HyperlendSupplyFuse.enter`, which is why the answer comes
+    ///      from the fuse code and not from the selector alone), and `enterTransient` and `exitTransient` are not
+    ///      entry functions of a forwarded action.
+    function isHyperCorePendingSafe(bytes4 selector_) external pure override returns (bool) {
+        return selector_ == this.exit.selector;
     }
 
     /// @notice Enters (borrows) assets from Hyperlend protocol and enforces the LTV cap
@@ -140,6 +151,10 @@ contract HyperlendBorrowFuse is IFuseCommon {
     /// @notice Exits (repays) assets to Hyperlend protocol
     /// @dev The pool allowance is reset to zero after the repay, so no open allowance is left when the pool
     /// pulls less than approved (type(uint256).max or overpayment).
+    /// @dev In a HyperCore Core->EVM bridge window the record settles when the vault balance of the bridged token
+    /// reaches the balance at send plus the bridged amount. A plain repay lowers the existing balance below that
+    /// threshold, so it can delay settlement until the timeout (and a supply of the token does the same); repaying with
+    /// aTokens (`HyperlendRepayWithATokensFuse`) does not move the underlying and has no such delay.
     /// @param data_ Exit data containing asset address and amount to repay
     /// @return asset The address of the repaid asset
     /// @return amount The amount of assets repaid

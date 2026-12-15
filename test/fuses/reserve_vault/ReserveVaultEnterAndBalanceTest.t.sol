@@ -2,12 +2,10 @@
 pragma solidity 0.8.30;
 
 import {Vm} from "forge-std/Vm.sol";
-import {ERC4626} from "@openzeppelin/contracts/token/ERC20/extensions/ERC4626.sol";
-import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
-import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 
 import {PlasmaVault} from "../../../contracts/vaults/PlasmaVault.sol";
 import {PlasmaVaultGovernance} from "../../../contracts/vaults/PlasmaVaultGovernance.sol";
+import {IReserveVaultSettlementPreHook} from "../../../contracts/fuses/reserve_vault/ext/IReserveVaultSettlementPreHook.sol";
 import {PriceOracleMiddleware} from "../../../contracts/price_oracle/PriceOracleMiddleware.sol";
 import {FuseAction} from "../../../contracts/interfaces/IPlasmaVault.sol";
 import {
@@ -17,6 +15,7 @@ import {
 } from "../../../contracts/fuses/reserve_vault/ReserveVaultSupplyFuse.sol";
 
 import {MockERC20} from "../../test_helpers/MockERC20.sol";
+import {PlasmaVaultCloneLib} from "../../test_helpers/PlasmaVaultCloneLib.sol";
 import {MutableValuePriceFeed} from "../../managers/MutableValuePriceFeed.sol";
 import {ReserveVaultTestBase} from "./ReserveVaultTestBase.sol";
 
@@ -25,11 +24,6 @@ contract RevertingMemberVault {
     function asset() external pure returns (address) {
         revert("asset() must not be called");
     }
-}
-
-/// @dev A member vault whose asset is not the reserve vault's underlying
-contract OtherAssetMemberVault is ERC4626 {
-    constructor(IERC20 asset_) ERC4626(asset_) ERC20("Other member", "oMEM") {}
 }
 
 contract ReserveVaultEnterAndBalanceTest is ReserveVaultTestBase {
@@ -48,15 +42,13 @@ contract ReserveVaultEnterAndBalanceTest is ReserveVaultTestBase {
         address asset,
         uint256 amount,
         uint256 sharesBurned,
-        uint256 boost,
-        uint256 surplusAssets,
         uint256 principal
     );
 
     bytes32 private constant ENTER_TOPIC =
         keccak256("ReserveVaultSupplyFuseEnter(address,address,address,uint256,uint256,uint256)");
     bytes32 private constant EXIT_TOPIC =
-        keccak256("ReserveVaultSupplyFuseExit(address,address,address,uint256,uint256,uint256,uint256,uint256)");
+        keccak256("ReserveVaultSupplyFuseExit(address,address,address,uint256,uint256,uint256)");
 
     /// @dev Off-grid USDC price in the feed's 18 decimals
     int256 private constant OFF_GRID_PRICE = 999_873_211_457_913_207;
@@ -100,6 +92,12 @@ contract ReserveVaultEnterAndBalanceTest is ReserveVaultTestBase {
         );
         _reserveEnter(vaultA, 100_000_000);
         assertEq(_principal(vaultA), 100_000_000, "principal after first enter");
+        assertEq(vaultA.balanceOf(address(vaultC)), shares1, "no settlement shares after the first enter");
+
+        // the second enter settles C's shares first: the settlement shares are counted apart from the deposit shares
+        IReserveVaultSettlementPreHook.SettlementPreview memory preview = _previewSettlement(vaultA);
+        uint256 settlementShares = preview.targetShares[0] - preview.currentShares[0];
+        assertEq(settlementShares, 1, "settlement adds one share to cover the principal");
 
         uint256 shares2 = vaultA.previewDeposit(40_000_001);
         vm.expectEmit(false, false, false, true, address(vaultC));
@@ -115,7 +113,11 @@ contract ReserveVaultEnterAndBalanceTest is ReserveVaultTestBase {
 
         assertEq(_principal(vaultA), 140_000_001, "principal is the sum of both enters");
         assertEq(usdc.balanceOf(address(vaultC)), 300_000_000 - 140_000_001, "C idle decreased by the principal");
-        assertEq(vaultA.balanceOf(address(vaultC)), shares1 + shares2, "C holds the shares of both deposits");
+        assertEq(
+            vaultA.balanceOf(address(vaultC)),
+            shares1 + shares2 + settlementShares,
+            "C holds the shares of both deposits and of the settlement"
+        );
     }
 
     function testShouldKeepSeparateLedgersForMemberVaults() public {
@@ -334,7 +336,18 @@ contract ReserveVaultEnterAndBalanceTest is ReserveVaultTestBase {
 
     function testShouldConvertPrincipalOfMemberVaultWithDifferentAsset() public {
         MockERC20 other = new MockERC20("Other", "OTH", 8);
-        OtherAssetMemberVault member = new OtherAssetMemberVault(other);
+        PlasmaVault member = PlasmaVaultCloneLib.clone(plasmaVaultImpl);
+        {
+            address[] memory whitelist = new address[](1);
+            whitelist[0] = address(vaultC);
+            address[] memory updaters = new address[](1);
+            updaters[0] = ATOMIST;
+            _deployVault(member, "Member other asset", whitelist, updaters, address(other));
+            address[] memory reserveVaults = new address[](1);
+            reserveVaults[0] = address(vaultC);
+            _grantReserveVaults(member, reserveVaults);
+            _wireSettlementHook(member, settlementHook);
+        }
         MutableValuePriceFeed otherFeed = new MutableValuePriceFeed(2e18);
 
         // price of the other asset: 2 USD; the oracle of C is shared by the base's price feed set-up
@@ -360,7 +373,7 @@ contract ReserveVaultEnterAndBalanceTest is ReserveVaultTestBase {
         _execute(vaultC, address(supplyFuse), _enterData(address(member), 50e8));
         _refreshC();
 
-        assertEq(_principal(PlasmaVault(payable(address(member)))), 50e8, "principal in the other asset");
+        assertEq(_principal(member), 50e8, "principal in the other asset");
         // 100 USDC at 1 USD + 50 OTH at 2 USD = 200 USD = 200 USDC
         assertEq(vaultC.totalAssetsInMarket(RESERVE_MARKET), 200_000_000, "other asset converted through the oracle");
         assertEq(vaultC.totalAssets(), 200_000_000 + (300_000_000 - 100_000_000), "other asset funded from outside");

@@ -10,6 +10,9 @@ import {HyperCoreSupportedDexLib} from "./HyperCoreSupportedDexLib.sol";
 /// @dev Type flag occupies bits 255..248. Config stores its key in bits 247..240
 ///      and its value in bits 239..0 as specified in chat/INTERFACES.md.
 library HyperCoreSubstrateLib {
+    /// @dev Type bytes 8 (`SpotMarket`) and 9 (`SpotBalanceCap`) are reserved for `HyperCoreSpotSubstrateLib` (IL-9771).
+    ///      They are deliberately not members of this enum: `substrateType()` returns `Undefined` for them, so every
+    ///      lookup in this library skips them. Do not assign 8 or 9 to a new member.
     enum SubstrateType {
         Undefined,
         SpotToken,

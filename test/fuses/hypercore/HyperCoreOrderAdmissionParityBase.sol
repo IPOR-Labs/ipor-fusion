@@ -33,6 +33,8 @@ abstract contract HyperCoreOrderAdmissionParityBase is HyperCoreMultiMarketTestB
         bytes4 positionCapExceeded; // (uint32 asset, uint256 positionNotionalUsd6, uint256 capUsd6)
         bytes4 markPriceUnavailable; // (uint32 readIndex)
         bytes4 reduceOnlyRequired; // ()
+        bytes4 pendingReductionNoPosition; // (uint32 asset)
+        bytes4 pendingReductionWrongSide; // (uint32 asset, int64 szi, bool isBuy)
     }
 
     uint8 internal constant SHAPE_COUNT = 4;
@@ -996,6 +998,425 @@ abstract contract HyperCoreOrderAdmissionParityBase is HyperCoreMultiMarketTestB
             _assertRejected(abi.encodeWithSelector(e.cloidRequired), a, true, 100e8, sz + 1, false, TIF_GTC, 0);
             // zero amounts beat the lot check.
             _assertRejected(abi.encodeWithSelector(e.zeroAmount), a, true, 0, sz + 1, false, TIF_GTC, 1);
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // 23-30. Pending-transfer window (IL-9778): only a reduce-only order against the position passes
+    // ---------------------------------------------------------------------
+
+    /// @dev Opens a pending Transfer window on the vault (bare mode: the fuse itself is the only guard).
+    function _openWindow() internal {
+        _nextCoreBlock();
+        _setPendingTransferRecord();
+        assertTrue(_isPending(), "window open");
+    }
+
+    function _longSzi(uint32 asset_, uint64 units_) internal pure returns (int64) {
+        return int64(_unit(asset_) * units_);
+    }
+
+    function _pendingSlot0() internal view returns (bytes32) {
+        return vm.load(address(vault), PENDING_SLOT);
+    }
+
+    /// @dev Sends a reduce-only order that must be admitted in the open window and checks the exact CoreWriter payload,
+    ///      the untouched window record and the mini-gate field.
+    function _assertWindowAdmitted(uint32 asset_, bool isBuy_, uint64 sz_, uint8 tif_, uint128 cloid_) internal {
+        _nextCoreBlock();
+        bytes32 recordBefore = _pendingSlot0();
+        uint256 callsBefore = _coreWriterCallCount();
+        _order(asset_, isBuy_, 100e8, sz_, true, tif_, cloid_);
+        assertEq(_coreWriterCallCount(), callsBefore + 1, "a window reduce-only order sent one CoreWriter action");
+        assertEq(
+            _lastOrderPayload(),
+            _expectedOrderPayload(asset_, isBuy_, 100e8, sz_, true, tif_, cloid_),
+            "exact reduce-only payload"
+        );
+        assertEq(_pendingSlot0(), recordBefore, "window record untouched");
+        assertTrue(_isPending(), "window still open");
+        assertEq(_lastOrderL1Block(), core.getL1BlockNumber(), "lastOrderL1Block set");
+    }
+
+    /// @dev Without `reduceOnly` the window refuses with `HyperCoreActionPending` first, at every position state and
+    ///      before any other check.
+    function testParity23PendingNonReduceOnlyRevertsWithActionPending() public {
+        for (uint8 s; s < SHAPE_COUNT; ++s) {
+            uint32 a = _tradeAsset(s);
+            _applyShape(s);
+            _openWindow();
+            bytes memory pending = abi.encodeWithSelector(
+                HyperCorePendingLib.HyperCoreActionPending.selector,
+                _pendingUntil()
+            );
+            int64[3] memory positions = [int64(0), _longSzi(a, 2), -_longSzi(a, 2)];
+            for (uint256 i; i < positions.length; ++i) {
+                _setPosition(_readIndex(a), positions[i]);
+                _assertRejected(pending, a, true, 100e8, _oneUnitSz(a), false, TIF_GTC, 1);
+                _assertRejected(pending, a, false, 100e8, _oneUnitSz(a), false, TIF_GTC, 2);
+            }
+            // Precedence: the window beats every other check for a non-reduce-only order.
+            _assertRejected(pending, a, true, 100e8, _oneUnitSz(a), false, 0, 0);
+            core.setCoreUserExists(address(vault), false);
+            _assertRejected(pending, a, true, 100e8, _oneUnitSz(a), false, TIF_GTC, 1);
+            core.setCoreUserExists(address(vault), true);
+        }
+    }
+
+    function testParity24PendingReduceOnlyWithoutPositionReverts() public {
+        OrderFuseErrorSelectors memory e = _errorSelectors();
+        for (uint8 s; s < SHAPE_COUNT; ++s) {
+            uint32 a = _tradeAsset(s);
+            _applyShape(s);
+            _openWindow();
+            bytes memory err = abi.encodeWithSelector(e.pendingReductionNoPosition, a);
+            _assertRejected(err, a, true, 100e8, _oneUnitSz(a), true, TIF_GTC, 1);
+            _assertRejected(err, a, false, 100e8, _oneUnitSz(a), true, HyperCoreLib.TIF_IOC, 2);
+            // A position in another market does not count.
+            uint32 other = _isNative(a) ? uint32(a == NATIVE_0 ? NATIVE_1 : NATIVE_0) : uint32(NATIVE_0);
+            _setPosition(_readIndex(other), -_longSzi(other, 1));
+            _assertRejected(err, a, true, 100e8, _oneUnitSz(a), true, TIF_GTC, 3);
+            _setPosition(_readIndex(other), 0);
+        }
+    }
+
+    function testParity25PendingReduceOnlyOnPositionSideReverts() public {
+        OrderFuseErrorSelectors memory e = _errorSelectors();
+        for (uint8 s; s < SHAPE_COUNT; ++s) {
+            uint32 a = _tradeAsset(s);
+            _applyShape(s);
+            _openWindow();
+
+            int64 shortSzi = -_longSzi(a, 2);
+            _setPosition(_readIndex(a), shortSzi);
+            _assertRejected(
+                abi.encodeWithSelector(e.pendingReductionWrongSide, a, shortSzi, false),
+                a,
+                false,
+                100e8,
+                _oneUnitSz(a),
+                true,
+                TIF_GTC,
+                1
+            );
+
+            int64 longSzi = _longSzi(a, 2);
+            _setPosition(_readIndex(a), longSzi);
+            _assertRejected(
+                abi.encodeWithSelector(e.pendingReductionWrongSide, a, longSzi, true),
+                a,
+                true,
+                100e8,
+                _oneUnitSz(a),
+                true,
+                HyperCoreLib.TIF_ALO,
+                2
+            );
+        }
+    }
+
+    function testParity26PendingReduceOnlyAgainstPositionIsAdmitted() public {
+        uint8[3] memory tifs = [HyperCoreLib.TIF_IOC, HyperCoreLib.TIF_GTC, HyperCoreLib.TIF_ALO];
+        for (uint8 s; s < SHAPE_COUNT; ++s) {
+            uint32 a = _tradeAsset(s);
+            _applyShape(s);
+            _openWindow();
+            uint64 sz = _oneUnitSz(a);
+            for (uint256 i; i < tifs.length; ++i) {
+                // Short position, buy reduces it.
+                _setPosition(_readIndex(a), -_longSzi(a, 2));
+                _assertWindowAdmitted(a, true, sz, tifs[i], uint128(10 + i));
+                // Long position, sell reduces it.
+                _setPosition(_readIndex(a), _longSzi(a, 2));
+                _assertWindowAdmitted(a, false, sz, tifs[i], uint128(20 + i));
+            }
+        }
+    }
+
+    /// @dev Live check of 2026-12-03 (`SIZE_RULE: none`): Core trims a reduce-only order larger than the position
+    ///      to the position size, so the fuse applies no size rule and the oversized order is admitted unchanged.
+    function testParity27PendingReduceOnlyLargerThanPositionIsAdmitted() public {
+        for (uint8 s; s < SHAPE_COUNT; ++s) {
+            uint32 a = _tradeAsset(s);
+            _applyShape(s);
+            _openWindow();
+            _setPosition(_readIndex(a), -_longSzi(a, 1));
+            _assertWindowAdmitted(a, true, _oneUnitSz(a) * 5, TIF_GTC, 1);
+            _setPosition(_readIndex(a), _longSzi(a, 1));
+            _assertWindowAdmitted(a, false, _oneUnitSz(a) * 5, HyperCoreLib.TIF_IOC, 2);
+        }
+    }
+
+    /// @dev The window rule reads `szi` from 0x800 for native markets and from 0x813 for HIP-3 markets. The grant has
+    ///      no position cap, so the only position read on this path is the window rule's.
+    function testParity28PendingReductionReadsPositionFromTheRightPrecompile() public {
+        for (uint8 s; s < SHAPE_COUNT; ++s) {
+            uint32 a = _tradeAsset(s);
+            bool isNative = _isNative(a);
+            address used = isNative ? HyperCoreLib.POSITION_PRECOMPILE : HyperCoreLib.POSITION2_PRECOMPILE;
+            address other = isNative ? HyperCoreLib.POSITION2_PRECOMPILE : HyperCoreLib.POSITION_PRECOMPILE;
+            _applyShape(s);
+            _openWindow();
+            _setPosition(_readIndex(a), -_longSzi(a, 2));
+
+            core.setFail(other, true);
+            _assertWindowAdmitted(a, true, _oneUnitSz(a), TIF_GTC, 1);
+            core.setFail(other, false);
+
+            core.setFail(used, true);
+            _nextCoreBlock();
+            _assertRejected(
+                abi.encodeWithSelector(HyperCoreLib.HyperCorePrecompileFailed.selector, used),
+                a,
+                true,
+                100e8,
+                _oneUnitSz(a),
+                true,
+                TIF_GTC,
+                2
+            );
+            core.setFail(used, false);
+        }
+    }
+
+    /// @dev Every check that existed before keeps its precedence over the window rule: the order has no position, so
+    ///      without the earlier error it would end in `PendingReductionNoPosition`.
+    function testParity29PendingReductionKeepsEveryOtherCheck() public {
+        OrderFuseErrorSelectors memory e = _errorSelectors();
+        for (uint8 s; s < SHAPE_COUNT; ++s) {
+            uint32 a = _tradeAsset(s);
+            uint64 sz = _oneUnitSz(a);
+            uint32 readIndex = _readIndex(a);
+            _applyShape(s, 1_000e6, false, 0);
+            _openWindow();
+            // Sanity: the same order ends in the new error.
+            _assertRejected(
+                abi.encodeWithSelector(e.pendingReductionNoPosition, a),
+                a,
+                true,
+                100e8,
+                sz,
+                true,
+                TIF_GTC,
+                1
+            );
+
+            // Account not activated.
+            core.setCoreUserExists(address(vault), false);
+            _assertRejected(abi.encodeWithSelector(e.accountNotActivated), a, true, 100e8, sz, true, TIF_GTC, 1);
+            core.setCoreUserExists(address(vault), true);
+
+            // Market not granted.
+            uint32 ungranted = s < 2 ? uint32(5) : (s == 2 ? XYZ_SOXL_ASSET : uint32(PARA_TOTAL2_ASSET + 1));
+            _assertRejected(
+                abi.encodeWithSelector(e.marketNotGranted, ungranted),
+                ungranted,
+                true,
+                100e8,
+                100_000,
+                true,
+                TIF_GTC,
+                1
+            );
+
+            // tif, cloid, zero amounts, lot.
+            _assertRejected(abi.encodeWithSelector(e.invalidTif, uint8(0)), a, true, 100e8, sz, true, 0, 1);
+            _assertRejected(abi.encodeWithSelector(e.cloidRequired), a, true, 100e8, sz, true, TIF_GTC, 0);
+            _assertRejected(abi.encodeWithSelector(e.zeroAmount), a, true, 100e8, 0, true, TIF_GTC, 1);
+            _assertRejected(
+                abi.encodeWithSelector(e.invalidLot, uint64(_lot(a) + 1), _lot(a)),
+                a,
+                true,
+                100e8,
+                _lot(a) + 1,
+                true,
+                TIF_GTC,
+                1
+            );
+
+            // Per-order notional cap.
+            _assertRejected(
+                abi.encodeWithSelector(e.exceedsMaxNotional, uint256(1_001e6), uint88(1_000e6)),
+                a,
+                true,
+                1_001e8,
+                sz,
+                true,
+                TIF_GTC,
+                1
+            );
+
+            // Mark price unavailable for a sell.
+            uint64 markBefore = core.getMarkPx(readIndex);
+            core.setMarkPx(readIndex, 0);
+            _assertRejected(
+                abi.encodeWithSelector(e.markPriceUnavailable, readIndex),
+                a,
+                false,
+                100e8,
+                sz,
+                true,
+                HyperCoreLib.TIF_IOC,
+                1
+            );
+            core.setMarkPx(readIndex, markBefore);
+
+            // Position cap beats the wrong-side error: short 1.0, reduce-only sell 1.0 with a cap one below.
+            _setPosition(readIndex, -_longSzi(a, 1));
+            uint256 admission = _markUsd6(a) > 100e6 ? _markUsd6(a) : 100e6;
+            uint256 post = admission * 2;
+            _applyShape(s, BIG_CAP, false, uint88(post - 1));
+            _assertRejected(
+                abi.encodeWithSelector(e.positionCapExceeded, a, post, post - 1),
+                a,
+                false,
+                100e8,
+                sz,
+                true,
+                HyperCoreLib.TIF_IOC,
+                1
+            );
+            _setPosition(readIndex, 0);
+
+            // One order per Core L1 block: after an admitted window order the second one is rate limited; the window
+            // rule runs before the rate limit, so with the position gone the new error wins.
+            _applyShape(s);
+            _setPosition(readIndex, -_longSzi(a, 3));
+            _assertWindowAdmitted(a, true, sz, TIF_GTC, 5);
+            uint64 block1 = core.getL1BlockNumber();
+            _assertRejected(
+                abi.encodeWithSelector(HyperCorePendingLib.HyperCoreOrderRateLimited.selector, block1),
+                a,
+                true,
+                100e8,
+                sz,
+                true,
+                TIF_GTC,
+                6
+            );
+            _setPosition(readIndex, 0);
+            _assertRejected(
+                abi.encodeWithSelector(e.pendingReductionNoPosition, a),
+                a,
+                true,
+                100e8,
+                sz,
+                true,
+                TIF_GTC,
+                7
+            );
+        }
+
+        // Dex not enabled (HIP-3 only).
+        MarketGrant[] memory xyz = new MarketGrant[](1);
+        xyz[0] = _plainGrant(XYZ_NVDA_ASSET, BIG_CAP);
+        _grant(xyz, 0, new bytes32[](0));
+        _openWindow();
+        _assertRejected(
+            abi.encodeWithSelector(e.perpDexNotConfigured, XYZ_DEX),
+            XYZ_NVDA_ASSET,
+            true,
+            100e8,
+            100_000,
+            true,
+            TIF_GTC,
+            1
+        );
+        // Unsupported dex.
+        uint32 dexTwoAsset = 120000;
+        MarketGrant[] memory two = new MarketGrant[](1);
+        two[0] = _plainGrant(dexTwoAsset, BIG_CAP);
+        _grant(two, 0, new bytes32[](0));
+        _assertRejected(
+            abi.encodeWithSelector(e.unsupportedPerpDex, uint32(2)),
+            dexTwoAsset,
+            true,
+            100e8,
+            100_000,
+            true,
+            TIF_GTC,
+            1
+        );
+    }
+
+    /// @dev Outside the window the reduce-only order is admitted at every position state, as before IL-9778: no
+    ///      record, and a record that is settled but not yet cleared (same as no window).
+    function testParity30OutsideWindowReduceOnlyBehavesAsBefore() public {
+        for (uint8 s; s < SHAPE_COUNT; ++s) {
+            uint32 a = _tradeAsset(s);
+            uint32 readIndex = _readIndex(a);
+            uint64 sz = _oneUnitSz(a);
+            _applyShape(s);
+
+            // No record: no position, on the position's side (long + buy, short + sell), against it.
+            assertFalse(_isPending(), "no record");
+            _assertAdmitted(a, true, 100e8, sz, true, TIF_GTC, 1);
+            _setPosition(readIndex, _longSzi(a, 2));
+            _assertAdmitted(a, true, 100e8, sz, true, TIF_GTC, 2);
+            _assertAdmitted(a, false, 100e8, sz, true, HyperCoreLib.TIF_IOC, 3);
+            _setPosition(readIndex, -_longSzi(a, 2));
+            _assertAdmitted(a, false, 100e8, sz, true, HyperCoreLib.TIF_IOC, 4);
+            _assertAdmitted(a, true, 100e8, sz, true, TIF_GTC, 5);
+
+            // Settled but not cleared: the record stays in storage, the fuse treats it as no window.
+            _setPosition(readIndex, 0);
+            _openWindow();
+            vm.warp(_pendingUntil() + 1);
+            _nextCoreBlock();
+            assertTrue(_isPending(), "record still in storage");
+            assertGt(block.timestamp, _pendingUntil(), "the window time has passed");
+            _assertAdmitted(a, true, 100e8, sz, true, TIF_GTC, 6);
+            _setPosition(readIndex, _longSzi(a, 2));
+            _assertAdmitted(a, true, 100e8, sz, true, TIF_GTC, 7);
+            _assertAdmitted(a, true, 100e8, sz, false, TIF_GTC, 8);
+            assertTrue(_isPending(), "record never cleared by the order fuse");
+            vm.store(address(vault), PENDING_SLOT, bytes32(0));
+        }
+    }
+
+    /// @dev IL-9778 A4: `_validatePositionCap` runs before the window rule and models a full fill, so in the window a
+    ///      reduce-only order with `sz > 2 * abs(szi)` is treated as a flip and checked against `PerpPositionCap`
+    ///      (the opposite-side remainder `sz - abs(szi)` is the post size), while `sz == abs(szi)` is admitted.
+    function testParity31PendingOversizedReductionHitsPositionCap() public {
+        OrderFuseErrorSelectors memory e = _errorSelectors();
+        for (uint8 s; s < SHAPE_COUNT; ++s) {
+            uint32 a = _tradeAsset(s);
+            uint32 readIndex = _readIndex(a);
+            uint64 unitSz = _oneUnitSz(a);
+            uint256 admission = _markUsd6(a) > 100e6 ? _markUsd6(a) : 100e6;
+
+            // Position cap of 150 USD with a position of 1.0. Window open.
+            _applyShape(s, BIG_CAP, false, 150e6);
+            _openWindow();
+
+            // Short 1.0, reduce-only buy 3.0: post +2.0 (flip), valued at the limit price $100 -> 200e6 > cap.
+            _setPosition(readIndex, -_longSzi(a, 1));
+            _assertRejected(
+                abi.encodeWithSelector(e.positionCapExceeded, a, uint256(200e6), uint256(150e6)),
+                a,
+                true,
+                100e8,
+                unitSz * 3,
+                true,
+                TIF_GTC,
+                1
+            );
+            // sz == abs(szi): the order stays within the position and is admitted.
+            _assertWindowAdmitted(a, true, unitSz, TIF_GTC, 2);
+
+            // Long 1.0, reduce-only sell 3.0: post -2.0, valued at max(mark, limit).
+            _setPosition(readIndex, _longSzi(a, 1));
+            _assertRejected(
+                abi.encodeWithSelector(e.positionCapExceeded, a, admission * 2, uint256(150e6)),
+                a,
+                false,
+                100e8,
+                unitSz * 3,
+                true,
+                HyperCoreLib.TIF_IOC,
+                3
+            );
+            _assertWindowAdmitted(a, false, unitSz, HyperCoreLib.TIF_IOC, 4);
         }
     }
 }

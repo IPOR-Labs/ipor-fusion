@@ -124,6 +124,57 @@ contract HyperlendRepayWithATokensFuseForkTest is HyperlendForkTestBase {
         assertLe(_supplied(C.USDC), ROUNDING_TOLERANCE, "aToken drained");
     }
 
+    /// @dev C-004, pinned as observed on the fork (HyperEVM, Hyperlend pool): with a USDC debt and no USDC aToken the
+    ///      fuse forwards `max` (its own zero-balance no-op applies only to a finite amount), and the aToken burn
+    ///      reverts with `InvalidBurnAmount()` (0x2075cc10; only the selector is pinned, not which pool step raises it). The whole `execute` reverts with that bare selector.
+    function test_Max_WithZeroATokenBalance_RevertsInvalidBurnAmount() public {
+        _openWhypeCollateralUsdcDebt(WHYPE_COLLATERAL, USDC_DEBT);
+        assertEq(_supplied(C.USDC), 0, "no USDC aToken");
+        uint256 debtBefore = _debt(C.USDC);
+        assertGt(debtBefore, 0, "USDC debt exists");
+
+        vm.prank(ALPHA);
+        vm.expectRevert(abi.encodeWithSignature("InvalidBurnAmount()"));
+        vault.execute(_single(_repayWithATokensAction(C.USDC, type(uint256).max, 0)));
+
+        assertEq(_debt(C.USDC), debtBefore, "debt unchanged after revert");
+        assertEq(_supplied(C.USDC), 0, "aToken still zero");
+    }
+
+    /// @dev C-004, pinned as observed on the fork: with a USDC aToken balance and no USDC debt, `max` is forwarded and
+    ///      the pool reverts with `NoDebtOfSelectedType()` (0xf0788fb2); the call neither succeeds as a no-op nor
+    ///      touches the aToken balance. A `max` repay in a batch therefore reverts the whole batch in both states.
+    function test_Max_WithZeroDebt_RevertsNoDebtOfSelectedType() public {
+        _openUsdcCollateral(100e6);
+        uint256 suppliedBefore = _supplied(C.USDC);
+        assertGt(suppliedBefore, 0, "USDC aToken exists");
+        assertEq(_debt(C.USDC), 0, "no USDC debt");
+
+        vm.prank(ALPHA);
+        vm.expectRevert(abi.encodeWithSignature("NoDebtOfSelectedType()"));
+        vault.execute(_single(_repayWithATokensAction(C.USDC, type(uint256).max, 0)));
+
+        assertEq(_debt(C.USDC), 0, "still no debt");
+        assertEq(_supplied(C.USDC), suppliedBefore, "aToken unchanged after revert");
+    }
+
+    /// @dev Pinned as observed on the fork: a FINITE repay with aTokens and no debt is not a no-op either. The fuse
+    ///      sees a positive aToken balance, forwards the clipped amount and the pool reverts with
+    ///      `NoDebtOfSelectedType()` (0xf0788fb2); the whole `execute` reverts and the aToken balance is untouched.
+    function test_Finite_WithZeroDebt_RevertsNoDebtOfSelectedType() public {
+        _openUsdcCollateral(100e6);
+        uint256 suppliedBefore = _supplied(C.USDC);
+        assertGt(suppliedBefore, 10e6, "USDC aToken covers the finite amount");
+        assertEq(_debt(C.USDC), 0, "no USDC debt");
+
+        vm.prank(ALPHA);
+        vm.expectRevert(abi.encodeWithSignature("NoDebtOfSelectedType()"));
+        vault.execute(_single(_repayWithATokensAction(C.USDC, 10e6, 0)));
+
+        assertEq(_debt(C.USDC), 0, "still no debt");
+        assertEq(_supplied(C.USDC), suppliedBefore, "aToken unchanged after revert");
+    }
+
     function test_AmountAboveATokenIsCappedToBalance() public {
         _openPositionAWithUsdcDeposit();
         uint256 debtBefore = _debt(C.USDC);
@@ -199,6 +250,48 @@ contract HyperlendRepayWithATokensFuseForkTest is HyperlendForkTestBase {
         _execute(_repayWithATokensAction(C.USDC, supplied + 10e6, supplied));
 
         assertApproxEqAbs(_debt(C.USDC), debtBefore - supplied, ROUNDING_TOLERANCE, "repaid exactly the balance");
+    }
+
+    /// @dev C-011: the debt (about 100 USDC) limits the repayment below the request (140) and the aToken balance (150).
+    ///      The fuse sends 140 to the pool, the pool repays only the debt, so the minimum (120) is compared with the
+    ///      repaid amount (the debt), not with the sent amount. A mutation reporting the sent amount would not revert.
+    function test_MinAmount_RevertsWhenDebtLimitsRepaidBelowMinimum() public {
+        _openWhypeCollateralUsdcDebt(WHYPE_COLLATERAL, USDC_DEBT);
+        _dealToVault(C.USDC, 150e6);
+        _execute(_supplyAction(C.USDC, 150e6));
+        uint256 debtBefore = _debt(C.USDC);
+        uint256 suppliedBefore = _supplied(C.USDC);
+        assertLt(debtBefore, 120e6, "debt below the minimum");
+        assertGt(suppliedBefore, 140e6, "aToken covers the request");
+
+        vm.prank(ALPHA);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                HyperlendRepayWithATokensFuse.HyperlendRepayWithATokensFuseRepaidAmountBelowMinimum.selector,
+                C.USDC,
+                120e6,
+                debtBefore
+            )
+        );
+        vault.execute(_single(_repayWithATokensAction(C.USDC, 140e6, 120e6)));
+
+        assertEq(_debt(C.USDC), debtBefore, "debt unchanged after revert");
+        assertEq(_supplied(C.USDC), suppliedBefore, "aToken unchanged after revert");
+    }
+
+    /// @dev C-011 control: the same request with a minimum not above the debt passes; the debt goes to zero and the
+    ///      aToken balance falls by the debt, not by the 140 sent to the pool.
+    function test_MinAmount_PassesWhenDebtLimitedRepaidMeetsMinimum() public {
+        _openWhypeCollateralUsdcDebt(WHYPE_COLLATERAL, USDC_DEBT);
+        _dealToVault(C.USDC, 150e6);
+        _execute(_supplyAction(C.USDC, 150e6));
+        uint256 debtBefore = _debt(C.USDC);
+        uint256 suppliedBefore = _supplied(C.USDC);
+
+        _execute(_repayWithATokensAction(C.USDC, 140e6, debtBefore));
+
+        assertEq(_debt(C.USDC), 0, "debt fully repaid");
+        assertApproxEqAbs(_supplied(C.USDC), suppliedBefore - debtBefore, ROUNDING_TOLERANCE, "aToken fell by debt");
     }
 
     function test_MinAmount_RevertsWhenNoATokenAndMinimumPositive() public {

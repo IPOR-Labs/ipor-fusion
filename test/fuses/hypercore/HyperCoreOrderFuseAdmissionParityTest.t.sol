@@ -26,7 +26,9 @@ contract HyperCoreOrderFuseAdmissionParityTest is HyperCoreOrderAdmissionParityB
                 exceedsMaxNotional: HyperCoreOrderFuse.HyperCoreOrderFuseExceedsMaxNotional.selector,
                 positionCapExceeded: HyperCoreOrderFuse.HyperCoreOrderFusePositionCapExceeded.selector,
                 markPriceUnavailable: HyperCoreOrderFuse.HyperCoreOrderFuseMarkPriceUnavailable.selector,
-                reduceOnlyRequired: HyperCoreOrderFuse.HyperCoreOrderFuseReduceOnlyRequired.selector
+                reduceOnlyRequired: HyperCoreOrderFuse.HyperCoreOrderFuseReduceOnlyRequired.selector,
+                pendingReductionNoPosition: HyperCoreOrderFuse.HyperCoreOrderFusePendingReductionNoPosition.selector,
+                pendingReductionWrongSide: HyperCoreOrderFuse.HyperCoreOrderFusePendingReductionWrongSide.selector
             });
     }
 

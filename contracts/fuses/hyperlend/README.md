@@ -239,6 +239,45 @@ every vault that needs a tighter bound.
     - cap path with a flagged buffer and debt: the Hyperlend entry is skipped and the second source serves it: 359,158;
     - under the cap, the Hyperlend pull passes: 384,662.
 
+## Risk-reducing actions while a transfer is pending
+
+While a HyperCore transfer is pending, `PlasmaVault.execute` is refused by default. The only exception is the entry
+contract `HyperCorePendingSafeExecutor`, which forwards a batch only when every action in it is marked pending-safe by
+its fuse. Three Hyperlend entries carry the marker (`isHyperCorePendingSafe`):
+
+- `HyperlendSupplyFuse.enter`, selector `0xd5ee7916`: supply. It adds collateral and cannot raise debt.
+- `HyperlendBorrowFuse.exit`, selector `0x92876ac8`: repay. It lowers debt and cannot open exposure.
+- `HyperlendRepayWithATokensFuse.enter`, selector `0x41b11ae7`: repay with aTokens. It lowers debt and collateral
+  together and pulls no underlying in or out of the vault.
+
+The selector `0xd5ee7916` is also `HyperlendBorrowFuse.enter`, which is **not** marked. The marker is read from the fuse
+that the action names, so the same calldata passes only through `HyperlendSupplyFuse`.
+
+Not marked, and why:
+
+- `HyperlendBorrowFuse.enter` (borrow): adds debt and moves pool funds into the vault.
+- `HyperlendSupplyFuse.exit` and `instantWithdraw`: remove collateral, which can push the position over the LTV cap.
+- `HyperlendCollateralFuse` enable and disable: change which supply counts as collateral. A disable is also rejected
+  above the cap.
+- `enterTransient` and `exitTransient` on every fuse: not entry functions of a forwarded action.
+
+Excluding the explicit collateral actions does not stop automatic collateral enabling. The first supply from a zero
+balance turns the flag on by itself (see _Hyperlend facts_), so a supply in the window can still change collateral.
+
+The _USDC buffer recipe_ does not work in the window through the entry contract. Its second step,
+`HyperlendCollateralFuse.exit`, has no marker, so the whole batch is refused. In the window you may only top up an
+existing buffer with `HyperlendSupplyFuse.enter`, which keeps the flag off when the balance is already above zero. Create
+or recreate the buffer after settlement.
+
+**Bridge window rule (Core to EVM transfer).** While a Core to EVM transfer is pending, the vault balance of the bridged
+token is what settlement waits for. A plain repay of that token (`HyperlendBorrowFuse.exit`) lowers the balance, so
+settlement can be delayed until the timeout. Repay with aTokens (`HyperlendRepayWithATokensFuse.enter`) instead, which
+does not move the underlying. If that is not possible, wait for settlement. A top-up supply of the bridged token moves
+the underlying out of the vault in the same way, so it has the same effect.
+
+The entry contract, the pre-hook and the full list of pending-safe fuses are described in the
+[HyperCore README](../hypercore/README.md#risk-reducing-actions-while-a-transfer-is-pending).
+
 ## Hazards for operators
 
 - **Do not add Aave V3 fuses** pointing at the Hyperlend provider, nor generic fuses with pool access (call-anything,
@@ -247,6 +286,10 @@ every vault that needs a tighter bound.
 - **Do not configure another Hyperlend market ID for the same vault and pool account.** Market IDs do not isolate pool
   positions: the vault's pool account is the same, while each market reads only its own granted reserves. Debt opened
   through another market ID is invisible to market 63's valuation and cap.
+- **Do not treat a marked Hyperlend action as safe in a Core to EVM bridge window.** Only the three entries in
+  [Risk-reducing actions while a transfer is pending](#risk-reducing-actions-while-a-transfer-is-pending) pass the
+  window. A plain repay or a supply of the bridged token delays settlement until the timeout; use the aToken repay
+  instead. The stretched window can also trip the NAV-jump breaker at the first market-55 refresh after the timeout.
 
 ## Hyperlend facts (HyperEVM fork, block 52,367,159)
 
@@ -269,6 +312,25 @@ Behaviour the code relies on:
 - The first supply from a zero balance turns the collateral flag on; a full withdrawal clears it.
 - Repay with `type(uint256).max` repays exactly the debt; the pool pulls less than approved, so the borrow fuse resets
   the allowance to 0 after repaying.
+- Repay with aTokens and `type(uint256).max`: `HyperlendRepayWithATokensFuse` forwards `max` unchanged to the pool; its
+  own zero and no-op handling applies only to finite amounts. The pool's reverts reach the caller as the bare pool
+  errors, and the whole `PlasmaVault.execute` reverts:
+    - zero aToken balance with outstanding debt: `InvalidBurnAmount()` (`0x2075cc10`; the test pins the selector only), debt
+      unchanged;
+    - aTokens but zero debt: `NoDebtOfSelectedType()` (`0xf0788fb2`); there is no no-op success and no event with
+      `amountRepaid = 0`.
+- Repay with aTokens and a **finite** amount, aTokens but zero debt: the fuse forwards the clipped amount and the pool
+  also reverts `NoDebtOfSelectedType()` (`0xf0788fb2`), so the whole batch reverts (a finite amount is not a no-op
+  here; the fuse's own no-op applies only to a zero amount or a zero aToken balance).
+- A finite amount larger than the debt repays only the debt. The fuse measures the repaid amount, not the amount sent,
+  and checks `minAmount` against it.
+
+**Operator rule:** a repay with aTokens reverts the whole batch when the vault has no debt of that asset (finite amount
+or `max`), and a `max` repay also reverts with a zero aToken balance. Check the debt (and, for `max`, the aToken
+balance) before any repay with aTokens, not only before `max`.
+
+Pinned by `HyperlendRepayWithATokensFuseForkTest` (HyperEVM fork): `test_Max_WithZeroATokenBalance_RevertsInvalidBurnAmount`,
+`test_Max_WithZeroDebt_RevertsNoDebtOfSelectedType` and `test_Finite_WithZeroDebt_RevertsNoDebtOfSelectedType`.
 
 ## Code origin
 

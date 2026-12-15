@@ -2,7 +2,6 @@
 
 pragma solidity ^0.8.24;
 
-import "./IFlashLoanProvider.sol";
 import "./IExchange.sol";
 
 interface IZapper {
@@ -28,7 +27,7 @@ interface IZapper {
         address receiver;
     }
 
-    function flashLoanProvider() external view returns (IFlashLoanProvider);
+    function flashLoanProvider() external view returns (address);
 
     function exchange() external view returns (IExchange);
 

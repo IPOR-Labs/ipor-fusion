@@ -51,6 +51,12 @@ contract HyperCore is CoreExecution {
             return;
         }
 
+        if (kind == HLConstants.SET_ABSTRACTION_ACTION) {
+            (address user, uint8 mode) = abi.decode(data, (address, uint8));
+            executeSetAbstraction(sender, user, mode);
+            return;
+        }
+
         if (kind == HLConstants.USD_CLASS_TRANSFER_ACTION) {
             executeUsdClassTransfer(sender, abi.decode(data, (UsdClassTransferAction)));
             return;

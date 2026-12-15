@@ -11,11 +11,11 @@ of a live RPC fork.
 ## Files copied (path in this dir ← upstream path)
 
 - `CoreSimulatorLib.sol` ← `test/simulation/CoreSimulatorLib.sol`
-- `HyperCore.sol` ← `test/simulation/HyperCore.sol`
+- `HyperCore.sol` ← `test/simulation/HyperCore.sol` (**modified**)
 - `PrecompileSim.sol` ← `test/simulation/PrecompileSim.sol` (**modified**, see below)
 - `CoreWriterSim.sol` ← `test/simulation/CoreWriterSim.sol` (**modified**, see below)
 - `hyper-core/CoreExecution.sol` ← `test/simulation/hyper-core/CoreExecution.sol` (**modified**)
-- `hyper-core/CoreView.sol` ← `test/simulation/hyper-core/CoreView.sol`
+- `hyper-core/CoreView.sol` ← `test/simulation/hyper-core/CoreView.sol` (**modified**)
 - `hyper-core/CoreState.sol` ← `test/simulation/hyper-core/CoreState.sol` (**modified**)
 - `src/PrecompileLib.sol` ← `src/PrecompileLib.sol`
 - `src/CoreWriterLib.sol` ← `src/CoreWriterLib.sol`
@@ -25,7 +25,7 @@ of a live RPC fork.
 - `src/interfaces/ITokenRegistry.sol` ← `src/interfaces/ITokenRegistry.sol`
 - `src/interfaces/ICoreWriter.sol` ← `src/interfaces/ICoreWriter.sol`
 - `src/interfaces/ICoreDepositWallet.sol` ← `src/interfaces/ICoreDepositWallet.sol`
-- `utils/RealL1Read.sol` ← `test/utils/RealL1Read.sol` (kept for compilation only — its RPC-backed
+- `utils/RealL1Read.sol` ← `test/utils/RealL1Read.sol` (**modified**; kept for compilation only — its RPC-backed
   functions are fork-only and are not exercised by the offline flow test; see below)
 
 Not vendored: `test/utils/L1Read.sol`, `test/utils/PrecompileSimulator.sol`,
@@ -96,6 +96,87 @@ needed by the offline path this repo's fuses exercise.
    Core oracle price independently of the mark price. Offline, an oracle price that was never pinned reads as the
    current mark price (upstream returned 0), so tests that only move the mark keep a zero mark/oracle deviation
    for the valuation band `HyperCoreValuationLib` enforces.
+
+7. **`hyper-core/CoreExecution.sol` — reduce-only perp orders (IL-9778).** `executePerpLimitOrder` now reads
+   `LimitOrderAction.reduceOnly` (upstream ignores it), following a live check on HyperCore mainnet on 2026-12-03
+   (test vault on HyperEVM; no RPC URLs or keys recorded here). Measured: a reduce-only order with no position is
+   rejected (no fill) for both buy and sell; a reduce-only order on the position's own side is rejected; a
+   reduce-only order on the opposite side larger than the position fills only the position size (0.40 buy against a
+   0.20 short filled 0.20, position to 0, never flipped); a non-reduce-only order is unchanged; the spot USDC
+   balance is unchanged by a perp fill. The simulator mirrors this by returning without a fill or trimming `sz` to
+   `|position|`. Pinned by `test/fuses/hypercore/HyperCoreSimulatorReduceOnlyTest.t.sol`.
+
+8. **`hyper-core/CoreExecution.sol` — unmatched IOC spot orders are dropped (IL-9771).** `executeSpotLimitOrder`
+   no longer pushes a non-executable order with `encodedTif == 3` (IOC) into `_pendingOrders`; GTC and ALO still rest
+   and fill later when the spot price crosses the limit. Source: the HyperCore IOC definition;
+   for spot this is **confirmed on HyperEVM mainnet on 2026-12-07** (IL-9771 live check, market 55). The perp path is
+   unchanged. Pinned by `test/fuses/hypercore/HyperCoreSimulatorSpotOrderTest.t.sol`.
+
+9. **`hyper-core/CoreExecution.sol` — spot buy fee is taken in the received base token (IL-9771).** `_executeSpotBuy`
+   debits the quote token (USDC) without a fee and reduces the credited base token by `spotMakerFee` (upstream added the
+   fee to the USDC debit). `_executeSpotSell` is unchanged (fee in USDC). Source: the fee currency measured in IL-8416
+   (HyperCore fees are charged in the received asset), **confirmed on HyperEVM mainnet on 2026-12-07** (IL-9771 live
+   check). The simulator still executes at the spot price without book depth. Pinned by
+   `HyperCoreSimulatorSpotOrderTest`.
+
+10. **`HyperCore.sol` / `hyper-core/CoreState.sol` / `hyper-core/CoreExecution.sol` / `hyper-core/CoreView.sol` — account
+    mode and CoreWriter action 16 (IL-9862).** Upstream ignores action 16 (`SET_ABSTRACTION_ACTION`). The simulator now
+    keeps a mode per address (`0` never set = `default`, `1` disabled, `2` unifiedAccount, `3` portfolioMargin),
+    `executeRawAction` decodes `(address user, uint8 mode)`, and `CoreExecution.executeSetAbstraction` applies it only
+    when `user` is the sender and the value is 1, 2 or 3 (other values and another account are ignored; sub-accounts
+    are not modelled). The "only the sender's own account" rule is assumed from the documentation: no mainnet run
+    sent action 16 for another account. `CoreView.readAccountMode(address)` is a plain view for tests, not a precompile.
+    - **Measured on HyperEVM mainnet on 2026-12-08** (live check with raw action 16, no fuse): the action is accepted
+      from an EOA and from a contract account; the mode reads back about 1.3 to 1.8 s after the EVM block; a mode
+      change has no fee and no ledger entry; switching `default` to `unifiedAccount` moved the account's perp USDC
+      onto spot (precompile `0x801` reads it), the total value did not change; switching back to `disabled` did NOT
+      move it back. The simulator mirrors this: moving to mode 2 or 3 from mode 0 or 1 moves the whole default-dex perp
+      balance to spot (6 to 8 decimals), margin backing open positions included; moving to mode 1 moves nothing.
+      Measured only with no open position, so the open-position case is modelled, not measured; a
+      contract account in `default` going to `disabled` kept all fields unchanged (its perp balance was 0).
+    - **Modelled from the Hyperliquid documentation, not measured:** mode 3 (portfolioMargin) behaves like mode 2; the
+      application delay of the action is the existing CoreWriter queue (next block), not the measured 0.5 to 0.7 s.
+    Pinned by `test/fuses/hypercore/HyperCoreSimulatorAccountModeTest.t.sol`.
+
+11. **`hyper-core/CoreExecution.sol` — shared-balance branch for realized perp results (IL-9862).** The four places
+    that book a realized result when a perp position is closed or reduced now go through one helper,
+    `_bookRealizedPnl`. In the default and disabled modes it does what upstream did (profit and loss on the perp
+    balance). In modes 2 and 3 a **positive** result is credited to spot USDC (6 to 8 decimals) and the perp balance
+    gets nothing; a loss and every fee stay on the perp balance as before. The switch to mode 2 or 3 empties that balance, so a
+    test must restore a perp balance by hand before trading in those modes (a loss would otherwise underflow and a
+    fee check would fail); with `revertOnFailure` false a failing order is then dropped silently. **This branch is a model from the
+    documentation ("Account abstraction modes": in unified mode balances are reported on spot), not a measurement
+    under trading.** What the live check recorded is only the reporting side: in `unifiedAccount` the perp dex 0 read
+    0 and the whole USDC balance read on spot. The branch is used only by the test that shows the harm of a unified
+    account (profit from a close landing on spot USDC); the modes 0 and 1 path is unchanged and the existing
+    simulator suites run without edits. Pinned by `HyperCoreSimulatorAccountModeTest`.
+
+12. **`utils/RealL1Read.sol` — no import of `HyperCore.sol` (IL-9914).** Upstream imports `HyperCore.sol` only to type
+   the file-level constant `hyperCore` (address `0x9999...9999`), whose single use is `hyperCore.useRealL1Read()`. That
+   import closed an import cycle with inheritance (`HyperCore` is `CoreExecution` is `CoreView` is `CoreState`, and
+   `CoreState` imports `RealL1Read`), which makes forge 1.10 fall back from its parallel compile to one whole-input
+   compile. The constant is now typed through the one-function interface `utils/IHyperCoreSimulatorFlags.sol`
+   (`useRealL1Read()`, same selector as the public getter in `CoreState.sol`). No logic change.
+
+13. **`hyper-core/CoreExecution.sol` — HYPE bridge delivery budget and fees (HYPE bridge ticket).**
+    - **Delivery gas.** `executeSpotSend` to the HYPE system address delivers native HYPE with
+      `call{value, gas: 6700}`. A call with value adds a 2 300 gas stipend, so the receiver gets 9 000 gas in total
+      (upstream gave 30 000 + 2 300 = 32 300). Source: on mainnet the delivery is a system transaction from
+      `0x2222…2222` with gas limit 30 000 and gas price 0, measured on 2026-12-09; the 9 000 total is the design budget
+      (30 000 minus the 21 000 base cost), not a measured receiver limit.
+    - **Fees, measured on HyperEVM mainnet on 2026-12-09 from EOA accounts.** HYPE Core to Core transfer: fee 0. HYPE
+      Core to EVM delivery: fee 0 in every token, delivered amount exactly `wei x 1e10`, delivered in the next EVM
+      block. Activating a new Core account costs 1 USDC charged to the sender in USDC (unchanged, `_chargeUSDCFee`).
+      The EVM to Core credit is floor(value / 1e10) (dust below 1e10 wei is not credited).
+    - **Test-only fee setter.** `setHypeBridgeOutFee(feeWei)` sets a sender-side fee for a HYPE bridge-out, charged in
+      HYPE on top of the amount; default 0 (the measured value). A send whose amount plus fee exceeds the balance is
+      dropped like any insufficient-balance action. It exists so tests can cover a fee below, equal to and above a
+      transfer amount; no such fee was observed for HYPE.
+    - **Not measured, assumptions.** The activation fee when the first credit of a new account comes from HyperEVM; who
+      pays the activation fee when the sender holds no USDC (the simulator reverts "insufficient USDC balance for fee");
+      the simulator executes a delivery in the same block as the action and does not model the one-block delay or a
+      delivery that never arrives; a rejected action is dropped silently by the queue as before. Pinned by
+      `test/fuses/hypercore/HyperCoreSimulatorHypeBridgeTest.t.sol`.
 
 ## Known gaps / not exercised offline
 

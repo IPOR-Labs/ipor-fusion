@@ -49,9 +49,16 @@ contract HyperCoreMockState {
         int8 evmExtraWeiDecimals;
     }
 
+    /// @dev Mirrors the `spotInfo` (0x80B) return: pair name and the two token indices (base, quote).
+    struct SpotInfo {
+        string name;
+        uint64[2] tokens;
+    }
+
     mapping(bytes32 => Position) private _positions;
     mapping(bytes32 => SpotBalance) private _spotBalances;
     mapping(address => uint64) private _withdrawable;
+    mapping(uint64 => SpotInfo) private _spotInfo;
     mapping(uint32 => uint64) private _markPx;
     mapping(uint32 => uint64) private _oraclePx;
     uint64 private _l1BlockNumber;
@@ -87,6 +94,9 @@ contract HyperCoreMockState {
             weiDecimals: 8,
             evmExtraWeiDecimals: 10
         });
+        // Spot pair 107 (HYPE/USDC) exactly as mainnet `spotInfo(107)` returns it: name is the four bytes
+        // "107" + 0x00, tokens [150, 0] (see HyperCoreSpotRawFixtures).
+        _spotInfo[107] = SpotInfo({name: string(hex"31303700"), tokens: [uint64(150), uint64(0)]});
         _perpAssetInfo[0] = PerpAssetInfo({
             coin: "BTC",
             marginTableId: 0,
@@ -128,6 +138,10 @@ contract HyperCoreMockState {
 
     function setPerpAssetInfo(uint32 asset, PerpAssetInfo calldata info) external {
         _perpAssetInfo[asset] = info;
+    }
+
+    function setSpotInfo(uint64 pairIndex, SpotInfo calldata info) external {
+        _spotInfo[pairIndex] = info;
     }
 
     function setTokenInfo(uint64 token, TokenInfo calldata info) external {
@@ -201,6 +215,10 @@ contract HyperCoreMockState {
         return _perpAssetInfo[asset];
     }
 
+    function getSpotInfo(uint64 pairIndex) external view returns (SpotInfo memory) {
+        return _spotInfo[pairIndex];
+    }
+
     function getTokenInfo(uint64 token) external view returns (TokenInfo memory) {
         return _tokenInfo[token];
     }
@@ -245,6 +263,7 @@ contract MockHyperCorePrecompiles {
     address private constant ORACLE_PX = 0x0000000000000000000000000000000000000807;
     address private constant L1_BLOCK_NUMBER = 0x0000000000000000000000000000000000000809;
     address private constant PERP_ASSET_INFO = address(uint160(0x80A));
+    address private constant SPOT_INFO = address(uint160(0x80B));
     address private constant TOKEN_INFO = address(uint160(0x80C));
     address private constant ACCOUNT_MARGIN_SUMMARY = address(uint160(0x80F));
     address private constant CORE_USER_EXISTS = 0x0000000000000000000000000000000000000810;
@@ -295,6 +314,12 @@ contract MockHyperCorePrecompiles {
             uint32 asset = abi.decode(input, (uint32));
             _requireHip3RegisteredIfApplicable(s, asset);
             return abi.encode(s.getPerpAssetInfo(asset));
+        } else if (self == SPOT_INFO) {
+            uint64 pairIndex = abi.decode(input, (uint64));
+            HyperCoreMockState.SpotInfo memory info = s.getSpotInfo(pairIndex);
+            // Mainnet reverts with PrecompileError for a pair index that does not exist.
+            require(bytes(info.name).length > 0, "MockHyperCorePrecompiles: unknown spot pair");
+            return abi.encode(info);
         } else if (self == TOKEN_INFO) {
             uint64 token = abi.decode(input, (uint64));
             return abi.encode(s.getTokenInfo(token));

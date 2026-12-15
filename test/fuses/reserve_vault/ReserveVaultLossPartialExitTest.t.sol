@@ -1,228 +1,171 @@
 // SPDX-License-Identifier: UNLICENSED
 pragma solidity 0.8.30;
 
-import {Vm} from "forge-std/Vm.sol";
 import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
-import {IERC4626} from "@openzeppelin/contracts/interfaces/IERC4626.sol";
 
 import {PlasmaVault} from "../../../contracts/vaults/PlasmaVault.sol";
+import {IReserveVaultSettlementPreHook} from "../../../contracts/fuses/reserve_vault/ext/IReserveVaultSettlementPreHook.sol";
 
 import {ReserveVaultTestBase} from "./ReserveVaultTestBase.sol";
-import {WindowRecorder, WindowProbeHook} from "./ReserveVaultLossFullExitTest.t.sol";
 
-/// @dev Partial exits of the reserve vault while the member vault is at a loss, a gain followed by a loss, and a member
-///      vault oracle price that is off the 1e6 grid of its 6-decimal asset
+/// @dev Partial exits of the reserve vault C from a member vault A that lost money: 40 + 60 without dust, the rounding
+///      right after an operation and its repair at the next settlement, ten equal exits, and a gain followed by a loss.
+///      Real clones, real `C.execute`, real settlement hook; the loss and the gain are real asset transfers.
 contract ReserveVaultLossPartialExitTest is ReserveVaultTestBase {
-    bytes32 internal constant MARKET_BALANCES_UPDATED = keccak256("MarketBalancesUpdated(uint256[],int256)");
-    bytes32 internal constant EXIT_EVENT =
-        keccak256("ReserveVaultSupplyFuseExit(address,address,address,uint256,uint256,uint256,uint256,uint256)");
+    /// @dev Shares of C in A after the first exit of 40 at the loss price
+    uint256 internal constant C_SHARES_AFTER_FIRST = 6_740_740_739;
 
-    uint256 internal constant C_SHARES = 10_000_000_000;
-
-    struct ExitInfo {
-        uint256 amount;
-        uint256 sharesBurned;
-        uint256 boost;
-        uint256 surplusAssets;
-        uint256 principal;
-        uint256 exitCount;
-        int256[] deltas;
+    /// @dev Price of one share of `vault_` rounded up, the most that the value of C's shares may be below the principal
+    ///      right after an operation
+    function _oneShareRoundedUp(PlasmaVault vault_) internal view returns (uint256) {
+        return Math.ceilDiv(vault_.totalAssets() + 1, vault_.totalSupply() + 100);
     }
 
-    /// @dev Vault formula with offset 2 (supply + 100), one virtual asset and zero fees
-    function _assetsOf(uint256 shares_, PlasmaVault vault_) internal view returns (uint256) {
-        return Math.mulDiv(shares_, vault_.totalAssets() + 1, vault_.totalSupply() + 100);
+    function _cPosition() internal view returns (uint256) {
+        return vaultA.convertToAssets(vaultA.balanceOf(address(vaultC)));
     }
 
-    /// @dev Smallest boost that makes all `shares_` worth `principal_` (independent model of the fuse)
-    function _modelBoost(PlasmaVault vault_, uint256 principal_, uint256 shares_) internal view returns (uint256) {
-        uint256 needed = Math.mulDiv(principal_, vault_.totalSupply() + 100, shares_, Math.Rounding.Ceil);
-        uint256 current = vault_.totalAssets() + 1;
-        return needed > current ? needed - current : 0;
-    }
-
-    function _parse(Vm.Log[] memory logs_) internal view returns (ExitInfo memory info) {
-        info.deltas = new int256[](4);
-        uint256 deltaCount;
-        for (uint256 i; i < logs_.length; ++i) {
-            if (logs_[i].emitter == address(vaultA) && logs_[i].topics[0] == MARKET_BALANCES_UPDATED) {
-                (uint256[] memory marketIds, int256 delta) = abi.decode(logs_[i].data, (uint256[], int256));
-                assertEq(marketIds.length, 1, "one market refreshed");
-                assertEq(marketIds[0], BOOST_MARKET, "boost market refreshed");
-                info.deltas[deltaCount++] = delta;
-            } else if (logs_[i].emitter == address(vaultC) && logs_[i].topics[0] == EXIT_EVENT) {
-                ++info.exitCount;
-                (, , , info.amount, info.sharesBurned, info.boost, info.surplusAssets, info.principal) = abi.decode(
-                    logs_[i].data,
-                    (address, address, address, uint256, uint256, uint256, uint256, uint256)
-                );
-            }
-        }
-    }
-
-    function _exitRecorded(uint256 amount_) internal returns (ExitInfo memory info, uint256 received) {
-        uint256 usdcBefore = usdc.balanceOf(address(vaultC));
-        vm.recordLogs();
-        _reserveExit(vaultA, amount_);
-        info = _parse(vm.getRecordedLogs());
-        received = usdc.balanceOf(address(vaultC)) - usdcBefore;
-    }
-
-    function _assertBoostGone(string memory label_) internal view {
-        assertEq(vaultA.totalAssetsInMarket(BOOST_MARKET), 0, string.concat(label_, ": market 62"));
-        assertEq(_boost(vaultA), 0, string.concat(label_, ": boost"));
-    }
-
-    function testShouldPayPrincipalInTwoPartialExitsWhenMemberVaultLost() public {
+    function testShouldPayPrincipalInTwoPartialExitsWithoutDustWhenMemberVaultLost() public {
         // given
         uint256 usersShares = _userDeposit(USERS_DEPOSIT);
         _fundC(PRINCIPAL);
         _reserveEnter(vaultA, PRINCIPAL);
         _loss(vaultA, LOSS);
-        assertEq(vaultA.balanceOf(address(vaultC)), C_SHARES, "C shares");
-        assertEq(vaultA.convertToAssets(C_SHARES), 90_000_000, "C position below principal");
 
-        uint256 firstBoost = _modelBoost(vaultA, PRINCIPAL, C_SHARES);
-        assertEq(firstBoost, 111_111_111, "model: first boost");
+        // when: first exit of 40
+        _reserveExit(vaultA, 40_000_000);
 
-        // when: first exit 40
-        (ExitInfo memory first, uint256 receivedFirst) = _exitRecorded(40_000_000);
-
-        // then
-        assertEq(first.exitCount, 1, "one exit event");
-        assertEq(first.amount, 40_000_000, "first amount");
-        assertEq(first.sharesBurned, 4_000_000_000, "first burns 40%");
-        assertEq(first.boost, firstBoost, "first boost");
-        assertEq(first.surplusAssets, 0, "first surplus");
-        assertEq(first.principal, 60_000_000, "first principal");
-        assertEq(first.deltas[0], int256(firstBoost), "first boost booked");
-        assertEq(first.deltas[1], -int256(firstBoost), "first boost released");
-        assertEq(first.deltas[2], 0, "no further refresh");
-        assertEq(receivedFirst, 40_000_000, "first received");
-        assertEq(vaultA.balanceOf(address(vaultC)), 6_000_000_000, "C shares after first");
+        // then: C got 40, the principal fell by 40 and the shares were burned at the settled price
+        assertEq(usdc.balanceOf(address(vaultC)), 40_000_000, "first received");
         assertEq(_principal(vaultA), 60_000_000, "principal after first");
+        assertEq(vaultA.balanceOf(address(vaultC)), C_SHARES_AFTER_FIRST, "C shares after first");
+        assertEq(vaultA.totalSupply(), 107_851_851_839, "A supply after first");
         assertEq(vaultA.totalAssets(), 960_000_000, "A assets after first");
-        assertEq(_sharePrice(vaultA), 896_265, "A price after first");
-        assertEq(_assetsOf(usersShares, vaultA), vaultA.convertToAssets(usersShares), "model: others after first");
-        _assertBoostGone("after first");
+        assertEq(_sharePrice(vaultA), 890_109, "A price after first");
+        assertEq(vaultA.convertToAssets(usersShares), 900_000_000, "others after first");
 
-        // and: second exit takes the rest, boost computed again from the remainder
-        uint256 secondBoost = _modelBoost(vaultA, 60_000_000, 6_000_000_000);
-        assertGt(secondBoost, 0, "model: second boost");
+        // and: the rounding of the withdrawal leaves C's shares one wei under the principal, within the price of one
+        // share rounded up
+        assertEq(_cPosition(), 59_999_999, "C position right after the first exit");
+        assertGe(_cPosition() + _oneShareRoundedUp(vaultA), 60_000_000, "within the price of one share");
+        assertEq(_oneShareRoundedUp(vaultA), 1, "price of one share rounded up");
 
-        // when
-        (ExitInfo memory second, uint256 receivedSecond) = _exitRecorded(60_000_000);
+        // when: second exit takes the rest
+        _reserveExit(vaultA, 60_000_000);
 
-        // then
-        assertEq(second.exitCount, 1, "one second exit event");
-        assertEq(second.sharesBurned, 6_000_000_000, "second burns the rest");
-        assertEq(second.boost, secondBoost, "second boost");
-        assertEq(second.surplusAssets, 0, "second surplus");
-        assertEq(second.principal, 0, "second principal");
-        assertEq(second.deltas[0], int256(secondBoost), "second boost booked");
-        assertEq(second.deltas[1], -int256(secondBoost), "second boost released");
-        assertEq(receivedSecond, 60_000_000, "second received");
-        assertEq(receivedFirst + receivedSecond, PRINCIPAL, "total received equals principal");
+        // then: no dust
+        assertEq(usdc.balanceOf(address(vaultC)), PRINCIPAL, "total received equals the principal");
         assertEq(vaultA.balanceOf(address(vaultC)), 0, "no C shares left");
-        assertEq(_principal(vaultA), 0, "principal zero, no dust");
-        assertEq(vaultA.totalSupply(), usersShares, "A supply");
+        assertEq(_principal(vaultA), 0, "principal zero");
+        assertEq(vaultA.totalSupply(), usersShares, "A supply is the users' shares");
         assertEq(vaultA.totalAssets(), 900_000_000, "A assets after second");
         assertEq(_sharePrice(vaultA), 890_109, "A price after second");
         assertEq(vaultA.convertToAssets(usersShares), 900_000_000, "others after second");
-        assertEq(_assetsOf(usersShares, vaultA), 900_000_000, "model: others after second");
-        _assertBoostGone("after second");
         assertEq(vaultC.totalAssets(), PRINCIPAL, "C total assets");
-        assertEq(vaultC.totalAssetsInMarket(RESERVE_MARKET), 0, "C market 61");
+        assertEq(vaultC.totalAssetsInMarket(RESERVE_MARKET), 0, "C market");
     }
 
-    function testShouldExitRemainderWithBoostAfterProfitPartialExitWithoutBoost() public {
+    function testShouldRestoreCoverageAtNextSettlementAfterRoundingOnPartialExit() public {
+        // given: the first exit of 40 leaves C's shares at 59 999 999 for a principal of 60 000 000
+        _userDeposit(USERS_DEPOSIT);
+        _fundC(PRINCIPAL);
+        _reserveEnter(vaultA, PRINCIPAL);
+        _loss(vaultA, LOSS);
+        _reserveExit(vaultA, 40_000_000);
+        assertEq(_cPosition(), 59_999_999, "C position right after the first exit");
+
+        // and: the preview shows the one share that the next settlement adds
+        IReserveVaultSettlementPreHook.SettlementPreview memory preview = _previewSettlement(vaultA);
+        assertEq(preview.currentShares[0], C_SHARES_AFTER_FIRST, "preview: current shares");
+        assertEq(preview.targetShares[0], C_SHARES_AFTER_FIRST + 1, "preview: target shares");
+
+        // when: another account deposits, which runs the settlement
+        uint256 triggererShares = _triggerSettlement(vaultA, 1_000_000);
+
+        // then: coverage is back
+        assertEq(vaultA.balanceOf(address(vaultC)), C_SHARES_AFTER_FIRST + 1, "C shares after the settlement");
+        assertEq(_cPosition(), 60_000_000, "C position after the settlement");
+        assertEq(_principal(vaultA), 60_000_000, "principal unchanged by the settlement");
+        uint256 triggererValue = vaultA.convertToAssets(triggererShares);
+        assertLe(triggererValue, 1_000_000, "the depositor is not paid above the deposit");
+        assertGe(triggererValue + 1, 1_000_000, "the depositor loses at most one wei");
+
+        // when: the rest exits
+        _reserveExit(vaultA, 60_000_000);
+
+        // then: C got the whole principal in two exits
+        assertEq(usdc.balanceOf(address(vaultC)), PRINCIPAL, "total received equals the principal");
+        assertEq(vaultA.balanceOf(address(vaultC)), 0, "no C shares left");
+        assertEq(_principal(vaultA), 0, "principal zero");
+    }
+
+    function testShouldPayPrincipalInTenEqualExitsAndKeepRoundingWithinOneShare() public {
+        // given
+        _userDeposit(USERS_DEPOSIT);
+        _fundC(PRINCIPAL);
+        _reserveEnter(vaultA, PRINCIPAL);
+        _loss(vaultA, LOSS);
+
+        // when: ten exits of 10
+        uint256 roundedDown;
+        for (uint256 i; i < 10; ++i) {
+            uint256 principalAfter = PRINCIPAL - (i + 1) * 10_000_000;
+            _reserveExit(vaultA, 10_000_000);
+
+            // then: after every exit the principal is exact and the position is the principal minus at most the
+            // price of one share rounded up
+            assertEq(_principal(vaultA), principalAfter, "principal after exit");
+            assertEq(usdc.balanceOf(address(vaultC)), (i + 1) * 10_000_000, "received after exit");
+            uint256 position = _cPosition();
+            assertLe(position, principalAfter, "position is not above the principal");
+            assertGe(position + _oneShareRoundedUp(vaultA), principalAfter, "within the price of one share");
+            if (position < principalAfter) {
+                ++roundedDown;
+            }
+        }
+
+        // then: the loop met the rounding at least once, and no dust is left
+        assertGt(roundedDown, 0, "the rounding case was reached");
+        assertEq(vaultA.balanceOf(address(vaultC)), 0, "no C shares left");
+        assertEq(_principal(vaultA), 0, "principal zero");
+        assertEq(usdc.balanceOf(address(vaultC)), PRINCIPAL, "total received equals the principal");
+    }
+
+    function testShouldExitRemainderInLossAfterPartialExitInProfit() public {
         // given: C enters, A gains, so the position is above the principal
         uint256 usersShares = _userDeposit(USERS_DEPOSIT);
         _fundC(PRINCIPAL);
         _reserveEnter(vaultA, PRINCIPAL);
         _gain(vaultA, GAIN);
-        assertGt(vaultA.convertToAssets(C_SHARES), PRINCIPAL, "position above principal");
+        assertEq(_cPosition(), 109_999_999, "position above the principal");
 
-        // when: partial exit while in profit
-        (ExitInfo memory first, uint256 receivedFirst) = _exitRecorded(40_000_000);
+        // when: partial exit in profit
+        _reserveExit(vaultA, 40_000_000);
 
-        // then: no boost
-        assertEq(first.exitCount, 1, "one exit event");
-        assertEq(first.boost, 0, "no boost in profit");
-        assertEq(first.deltas[0], 0, "no market 62 refresh");
-        assertEq(first.surplusAssets, 0, "no surplus on partial exit");
-        assertEq(first.principal, 60_000_000, "principal after first");
-        assertEq(receivedFirst, 40_000_000, "received first");
-        uint256 sharesLeft = vaultA.balanceOf(address(vaultC));
-        assertEq(sharesLeft, C_SHARES - first.sharesBurned, "shares left");
-        assertGt(sharesLeft, 0, "shares left non-zero");
-        _assertBoostGone("after first");
+        // then: the settlement burned the shares above the capital, C is worth the remaining principal
+        assertEq(usdc.balanceOf(address(vaultC)), 40_000_000, "first received");
+        assertEq(_principal(vaultA), 60_000_000, "principal after first");
+        assertEq(vaultA.balanceOf(address(vaultC)), 5_405_940_595, "C shares after first");
+        assertEq(vaultA.totalSupply(), 106_517_051_695, "A supply after first");
+        assertEq(vaultA.totalAssets(), 1_182_222_222, "A assets after first");
+        assertEq(_cPosition(), 59_999_999, "C position right after the first exit");
+        assertGe(_cPosition() + _oneShareRoundedUp(vaultA), 60_000_000, "within the price of one share");
+        assertEq(vaultA.convertToAssets(usersShares), 1_122_222_221, "others after first");
 
-        // and: A then loses so that the remaining position is below the remaining principal
-        _loss(vaultA, 2 * GAIN + 111_111_111);
-        assertLt(vaultA.convertToAssets(sharesLeft), 60_000_000, "remainder below principal");
-        uint256 boost = _modelBoost(vaultA, 60_000_000, sharesLeft);
-        assertGt(boost, 0, "model: boost");
+        // and: A then loses more than the gain, so C's shares are worth less than the remaining principal
+        _loss(vaultA, 3 * GAIN);
+        assertEq(vaultA.totalAssets(), 848_888_889, "A assets after the loss");
+        assertEq(_cPosition(), 43_082_706, "C position is below the remaining principal");
 
-        WindowRecorder recorder = new WindowRecorder(vaultA, vaultC, address(boostFuse), BOOST_MARKET);
-        _setPreHook(vaultA, IERC4626.withdraw.selector, address(new WindowProbeHook(recorder)));
+        // when: the rest exits
+        _reserveExit(vaultA, 60_000_000);
 
-        // when: exit the rest
-        (ExitInfo memory second, uint256 receivedSecond) = _exitRecorded(60_000_000);
-
-        // then
-        assertEq(second.exitCount, 1, "one second exit event");
-        assertEq(second.boost, boost, "boost of the remainder");
-        assertEq(second.deltas[0], int256(boost), "boost booked");
-        assertEq(second.deltas[1], -int256(boost), "boost released");
-        assertEq(second.sharesBurned, sharesLeft, "all remaining shares burned");
-        assertEq(second.surplusAssets, 0, "no surplus");
-        assertEq(second.principal, 0, "principal zero");
-        assertEq(receivedSecond, 60_000_000, "exactly the remaining principal");
-        assertEq(recorder.calls(), 1, "probe ran once");
-        assertEq(recorder.boostMarketAssets(), boost, "window: market 62");
-        assertEq(recorder.reservePosition(), 60_000_000, "window: C position equals remaining principal");
+        // then: C got exactly the remaining principal, the other holders bear the loss
+        assertEq(usdc.balanceOf(address(vaultC)), PRINCIPAL, "total received equals the principal");
         assertEq(vaultA.balanceOf(address(vaultC)), 0, "no C shares left");
         assertEq(_principal(vaultA), 0, "principal zero");
-        assertEq(vaultA.totalSupply(), usersShares, "A supply");
-        _assertBoostGone("after second");
-    }
-
-    function testShouldBookExactBoostWhenOraclePriceIsOffTheGrid() public {
-        // given: USDC at 0.999873211457913207 USD, 18 decimals
-        feedA.setPrice(999_873_211_457_913_207);
-        uint256 usersShares = _userDeposit(USERS_DEPOSIT);
-        _fundC(PRINCIPAL);
-        _reserveEnter(vaultA, PRINCIPAL);
-        _loss(vaultA, LOSS);
-        assertEq(vaultA.balanceOf(address(vaultC)), C_SHARES, "C shares");
-
-        uint256 boost = _modelBoost(vaultA, PRINCIPAL, C_SHARES);
-        assertEq(boost, 111_111_111, "model: boost");
-
-        WindowRecorder recorder = new WindowRecorder(vaultA, vaultC, address(boostFuse), BOOST_MARKET);
-        _setPreHook(vaultA, IERC4626.withdraw.selector, address(new WindowProbeHook(recorder)));
-
-        // when
-        (ExitInfo memory info, uint256 received) = _exitRecorded(PRINCIPAL);
-
-        // then: A books exactly X despite the price
-        assertEq(info.exitCount, 1, "one exit event");
-        assertEq(info.boost, boost, "event boost");
-        assertEq(info.deltas[0], int256(boost), "booked exactly the boost");
-        assertEq(info.deltas[1], -int256(boost), "released exactly the boost");
-        assertEq(recorder.calls(), 1, "probe ran once");
-        assertEq(recorder.boostMarketAssets(), boost, "window: market 62 holds exactly X");
-        assertEq(recorder.boostRead(), boost, "window: boost read");
-        assertEq(recorder.totalAssets(), 1_000_000_000 + boost, "window: A total assets");
-        assertEq(recorder.reservePosition(), PRINCIPAL, "window: C position equals principal");
-
-        assertEq(received, PRINCIPAL, "C received the principal");
-        assertEq(info.sharesBurned, C_SHARES, "all shares burned");
-        assertEq(info.principal, 0, "principal zero");
-        assertEq(vaultA.balanceOf(address(vaultC)), 0, "no C shares left");
-        assertEq(vaultA.totalSupply(), usersShares, "A supply");
-        assertEq(vaultA.totalAssets(), 900_000_000, "A assets after exit");
-        _assertBoostGone("after exit");
+        assertEq(vaultA.totalSupply(), usersShares, "A supply is the users' shares");
+        assertEq(vaultA.totalAssets(), 788_888_889, "A assets after second");
+        assertEq(vaultA.convertToAssets(usersShares), 788_888_889, "others after second");
     }
 }

@@ -14,7 +14,9 @@ import {PreHooksLib} from "../../../handlers/pre_hooks/PreHooksLib.sol";
 ///      an older PlasmaVaultBase have no such gate and still rely on this fuse-level check.
 ///      Limitations: on such a legacy vault a later re-wiring after exposure exists is NOT detected by this check (the
 ///      unhooked selector runs no HyperCore code); it only blocks the next exposure-creating action. Reduce-only
-///      orders, margin, send, cancel and builder-fee actions are not gated, so a mis-wired vault can still unwind.
+///      orders, margin, send, cancel, builder-fee and account-mode actions are not gated, so a mis-wired vault can still unwind.
+///      The HYPE bridge toward HyperCore (enter) is covered by this check; the bridge toward HyperEVM (exit) is not,
+///      as with the send fuse, so a mis-wired vault can still bring its HYPE back.
 library HyperCoreHookWiringLib {
     /// @dev Returned by `HyperCoreCapitalFlowPreHook.HYPERCORE_CAPITAL_FLOW_PRE_HOOK_ID()`.
     bytes32 internal constant CAPITAL_FLOW_PRE_HOOK_ID = keccak256("ipor.fusion.hypercore.CapitalFlowPreHook");

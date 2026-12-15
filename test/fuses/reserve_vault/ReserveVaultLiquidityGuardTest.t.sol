@@ -2,7 +2,6 @@
 pragma solidity 0.8.30;
 
 import {Vm} from "forge-std/Vm.sol";
-import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {IERC4626} from "@openzeppelin/contracts/interfaces/IERC4626.sol";
 
@@ -12,7 +11,6 @@ import {InstantWithdrawalFusesParamsStruct} from "../../../contracts/libraries/P
 import {PlasmaVaultConfigLib} from "../../../contracts/libraries/PlasmaVaultConfigLib.sol";
 import {IporFusionMarkets} from "../../../contracts/libraries/IporFusionMarkets.sol";
 import {IPreHook} from "../../../contracts/handlers/pre_hooks/IPreHook.sol";
-import {UpdateBalancesPreHook} from "../../../contracts/handlers/pre_hooks/pre_hooks/UpdateBalancesPreHook.sol";
 import {
     Erc4626SupplyFuse,
     Erc4626SupplyFuseEnterData,
@@ -27,7 +25,8 @@ import {TestAddresses} from "../../test_helpers/TestAddresses.sol";
 
 import {ReserveVaultTestBase} from "./ReserveVaultTestBase.sol";
 
-/// @dev Pre-hook that runs by delegatecall in the member vault and changes the vault's USDC balance by a fixed amount
+/// @dev Inner hook of the settlement wrapper: runs by delegatecall in the member vault and changes the vault's USDC
+///      balance by a fixed amount, which is what the final balance check of the exit must catch
 contract IdleMoverHook is IPreHook {
     address internal immutable TOKEN;
     address internal immutable SINK_ADDRESS;
@@ -51,61 +50,27 @@ contract IdleMoverHook is IPreHook {
 }
 
 /// @dev The liquidity rule of the reserve vault exit: the member vault A must not pull liquidity from its markets while
-///      the reserve vault C exits. Real clones, `C.execute`, real pre-hooks, real instant-withdraw pulls.
+///      the reserve vault C exits. Real clones, `C.execute`, the real settlement pre-hook, real instant-withdraw pulls.
 contract ReserveVaultLiquidityGuardTest is ReserveVaultTestBase {
-    error ReserveVaultSupplyFuseInsufficientIdleLiquidity(address vault, uint256 idle, uint256 required);
-    error ReserveVaultSupplyFuseIdleBalanceMismatch(address vault, uint256 expected, uint256 actual);
-
-    bytes32 internal constant EXIT_EVENT =
-        keccak256("ReserveVaultSupplyFuseExit(address,address,address,uint256,uint256,uint256,uint256,uint256)");
     bytes32 internal constant ERC4626_EXIT_FAILED =
         keccak256("Erc4626SupplyFuseExitFailed(address,address,address,uint256)");
 
-    uint256 internal constant C_SHARES = 10_000_000_000;
+    /// @dev Mirror of the offset that `PlasmaVault.withdraw` adds to the target when it checks its idle balance
     uint256 internal constant WITHDRAW_OFFSET = 10;
 
     // ---------------------------------------------------------------------------------------------------------------
     // Helpers
     // ---------------------------------------------------------------------------------------------------------------
 
-    /// @dev Loss case: users deposit, C enters `PRINCIPAL` into A, A loses so that its idle balance is `idle_`; A has no
-    ///      other market position, so C's position is worth far less than the principal and the exit needs a boost
-    function _setUpLossWithIdle(uint256 idle_) internal {
-        _setUpPrincipalInA();
-        _loss(vaultA, usdc.balanceOf(address(vaultA)) - idle_);
-        assertEq(usdc.balanceOf(address(vaultA)), idle_, "idle of A (loss)");
-        assertEq(vaultA.totalAssets(), idle_, "A total assets (loss)");
-    }
-
-    /// @dev No-boost case: A parks its surplus USDC in C (standard ERC4626 market), so that its idle balance is `idle_`
-    ///      while its total assets are unchanged
+    /// @dev A parks its surplus USDC in C (standard ERC4626 market), so that its idle balance is `idle_` while its
+    ///      total assets are unchanged
     function _moveIdleOutOfA(uint256 idle_) internal {
         _memberDepositToC(vaultA, usdc.balanceOf(address(vaultA)) - idle_);
         assertEq(usdc.balanceOf(address(vaultA)), idle_, "idle of A (parked)");
     }
 
-    /// @dev Profit case: C entered `PRINCIPAL` into A and A gained, the position is worth more than the principal
-    function _setUpProfit() internal {
-        _setUpPrincipalInA();
-        _gain(vaultA, GAIN);
-    }
-
-    /// @dev Value of the surplus shares that remain after C's exit of `amount_`, as `ReserveVaultSupplyFuse` reads it
-    ///      right before the surplus `redeem` (vault formula: supply + 100, assets + 1, floor)
-    function _surplusValue(uint256 amount_) internal view returns (uint256) {
-        uint256 burned = vaultA.previewWithdraw(amount_);
-        uint256 rest = vaultA.balanceOf(address(vaultC)) - burned;
-        return Math.mulDiv(rest, vaultA.totalAssets() - amount_ + 1, vaultA.totalSupply() - burned + 100);
-    }
-
-    function _surplusRequired(uint256 amount_) internal view returns (uint256 value, uint256 required) {
-        value = _surplusValue(amount_);
-        required = value + (value * 2) / 100;
-    }
-
     struct State {
         uint256 principal;
-        uint256 boost;
         uint256 idleA;
         uint256 sharesOfCInA;
         uint256 usdcC;
@@ -115,7 +80,6 @@ contract ReserveVaultLiquidityGuardTest is ReserveVaultTestBase {
 
     function _state() internal view returns (State memory s) {
         s.principal = _principal(vaultA);
-        s.boost = _boost(vaultA);
         s.idleA = usdc.balanceOf(address(vaultA));
         s.sharesOfCInA = vaultA.balanceOf(address(vaultC));
         s.usdcC = usdc.balanceOf(address(vaultC));
@@ -126,7 +90,6 @@ contract ReserveVaultLiquidityGuardTest is ReserveVaultTestBase {
     function _assertSameState(State memory before_, string memory what_) internal view {
         State memory after_ = _state();
         assertEq(after_.principal, before_.principal, string.concat(what_, ": principal"));
-        assertEq(after_.boost, before_.boost, string.concat(what_, ": boost"));
         assertEq(after_.idleA, before_.idleA, string.concat(what_, ": idle of A"));
         assertEq(after_.sharesOfCInA, before_.sharesOfCInA, string.concat(what_, ": C shares in A"));
         assertEq(after_.usdcC, before_.usdcC, string.concat(what_, ": USDC of C"));
@@ -137,10 +100,21 @@ contract ReserveVaultLiquidityGuardTest is ReserveVaultTestBase {
     function _expectInsufficient(uint256 idle_, uint256 required_) internal {
         vm.expectRevert(
             abi.encodeWithSelector(
-                ReserveVaultSupplyFuseInsufficientIdleLiquidity.selector,
+                ReserveVaultSupplyFuse.ReserveVaultSupplyFuseInsufficientIdleLiquidity.selector,
                 address(vaultA),
                 idle_,
                 required_
+            )
+        );
+    }
+
+    function _expectMismatch(uint256 expected_, uint256 actual_) internal {
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                ReserveVaultSupplyFuse.ReserveVaultSupplyFuseIdleBalanceMismatch.selector,
+                address(vaultA),
+                expected_,
+                actual_
             )
         );
     }
@@ -153,21 +127,8 @@ contract ReserveVaultLiquidityGuardTest is ReserveVaultTestBase {
         }
     }
 
-    function _exitEventAssets(Vm.Log[] memory logs_) internal view returns (uint256 surplusAssets, uint256 count) {
-        for (uint256 i; i < logs_.length; ++i) {
-            if (logs_[i].emitter == address(vaultC) && logs_[i].topics[0] == EXIT_EVENT) {
-                ++count;
-                (, , , , , , surplusAssets, ) = abi.decode(
-                    logs_[i].data,
-                    (address, address, address, uint256, uint256, uint256, uint256, uint256)
-                );
-            }
-        }
-    }
-
     /// @dev A's instant-withdraw list: the standard ERC4626 fuse on the market whose substrate is C. A is also exempted
-    ///      from C's redemption delay (the member vaults of a reserve vault are exempt), so the only thing that can stop
-    ///      A's pull from C is C's own reentrancy lock
+    ///      from C's redemption delay, so the only thing that can stop A's pull from C is C's own reentrancy lock
     function _configureInstantWithdrawOfAOnC() internal {
         address[] memory exempt = new address[](1);
         exempt[0] = address(vaultA);
@@ -184,62 +145,26 @@ contract ReserveVaultLiquidityGuardTest is ReserveVaultTestBase {
     }
 
     // ---------------------------------------------------------------------------------------------------------------
-    // 1. Precondition for withdraw: idle > amount + 10
+    // 1. Idle threshold: the exit needs idle > amount + 10
     // ---------------------------------------------------------------------------------------------------------------
 
-    function testShouldRevertWhenIdleEqualsAmountPlusOffsetOnLossPathWithBoost() public {
-        // given: A lost, its idle balance is exactly amount + 10; C's whole position is below its principal
-        _setUpLossWithIdle(PRINCIPAL + WITHDRAW_OFFSET);
-        assertLt(vaultA.convertToAssets(C_SHARES), PRINCIPAL, "position below principal: a boost is needed");
-        State memory before_ = _state();
-
-        // when / then
-        _expectInsufficient(PRINCIPAL + WITHDRAW_OFFSET, PRINCIPAL + WITHDRAW_OFFSET);
-        _reserveExit(vaultA, PRINCIPAL);
-
-        // then: nothing changed
-        _assertSameState(before_, "loss boundary revert");
-        assertEq(before_.principal, PRINCIPAL, "principal kept");
-        assertEq(vaultA.totalAssetsInMarket(BOOST_MARKET), 0, "no boost booked");
-    }
-
-    function testShouldExitWhenIdleIsOneAboveAmountPlusOffsetOnLossPathWithBoost() public {
-        // given
-        _setUpLossWithIdle(PRINCIPAL + WITHDRAW_OFFSET + 1);
-        uint256 usdcCBefore = usdc.balanceOf(address(vaultC));
-        vm.recordLogs();
-
-        // when
-        _reserveExit(vaultA, PRINCIPAL);
-
-        // then: the exit passed with a boost, and A paid exactly the amount
-        (uint256 surplusAssets, uint256 exitCount) = _exitEventAssets(vm.getRecordedLogs());
-        assertEq(exitCount, 1, "one exit event");
-        assertEq(surplusAssets, 0, "no surplus on the loss path");
-        assertEq(usdc.balanceOf(address(vaultC)) - usdcCBefore, PRINCIPAL, "C got the principal");
-        assertEq(usdc.balanceOf(address(vaultA)), WITHDRAW_OFFSET + 1, "A paid only the amount");
-        assertEq(_principal(vaultA), 0, "principal zero");
-        assertEq(_boost(vaultA), 0, "boost cleared");
-        assertEq(vaultA.balanceOf(address(vaultC)), 0, "all C shares burned");
-    }
-
-    function testShouldRevertWhenIdleEqualsAmountPlusOffsetOnNoBoostPath() public {
-        // given: A did not lose; its idle balance is exactly amount + 10 (the rest is parked in C)
+    function testShouldRevertWhenIdleEqualsAmountPlusOffsetOnFullExit() public {
+        // given: idle of A is exactly amount + 10
         _setUpPrincipalInA();
         _moveIdleOutOfA(PRINCIPAL + WITHDRAW_OFFSET);
-        assertEq(vaultA.convertToAssets(C_SHARES), PRINCIPAL, "position equals principal: no boost");
         State memory before_ = _state();
+        assertEq(before_.principal, PRINCIPAL, "principal recorded");
+        assertGt(before_.sharesOfCInA, 0, "C holds shares");
 
-        // when / then
+        // when / then: the exit is refused with the idle balance and the threshold, nothing moves
         _expectInsufficient(PRINCIPAL + WITHDRAW_OFFSET, PRINCIPAL + WITHDRAW_OFFSET);
         _reserveExit(vaultA, PRINCIPAL);
 
-        // then
-        _assertSameState(before_, "no-boost boundary revert");
+        _assertSameState(before_, "full exit at the threshold");
     }
 
-    function testShouldExitWhenIdleIsOneAboveAmountPlusOffsetOnNoBoostPath() public {
-        // given
+    function testShouldExitWhenIdleIsOneAboveAmountPlusOffsetOnFullExit() public {
+        // given: idle of A is amount + 11
         _setUpPrincipalInA();
         _moveIdleOutOfA(PRINCIPAL + WITHDRAW_OFFSET + 1);
         uint256 usdcCBefore = usdc.balanceOf(address(vaultC));
@@ -247,107 +172,133 @@ contract ReserveVaultLiquidityGuardTest is ReserveVaultTestBase {
         // when
         _reserveExit(vaultA, PRINCIPAL);
 
-        // then
+        // then: A paid exactly the amount from idle and pulled nothing, all principal and shares of C are gone
         assertEq(usdc.balanceOf(address(vaultC)) - usdcCBefore, PRINCIPAL, "C got the principal");
         assertEq(usdc.balanceOf(address(vaultA)), WITHDRAW_OFFSET + 1, "A paid only the amount");
         assertEq(_principal(vaultA), 0, "principal zero");
         assertEq(vaultA.balanceOf(address(vaultC)), 0, "all C shares burned");
     }
 
-    // ---------------------------------------------------------------------------------------------------------------
-    // 2. Surplus buffer at a full exit in profit: idle after the withdraw > value + 2%
-    // ---------------------------------------------------------------------------------------------------------------
-
-    function testShouldRevertAtomicallyWhenIdleAfterWithdrawDoesNotCoverSurplusBuffer() public {
-        // given: profit; the buffer for the surplus redeem is value + 2%
-        _setUpProfit();
-        (uint256 value, uint256 required) = _surplusRequired(PRINCIPAL);
-        assertGt(value, 0, "there is a surplus");
-        assertGt(required, value, "buffer above value");
-        assertGt(required + PRINCIPAL, PRINCIPAL + WITHDRAW_OFFSET, "the first check alone would pass");
-
-        // and: the idle balance after the withdraw equals the buffer exactly (pull threshold: idle <= required)
-        _moveIdleOutOfA(PRINCIPAL + required);
-        State memory before_ = _state();
-
-        // when / then: the surplus check reverts, and so does the earlier withdraw
-        _expectInsufficient(required, required);
-        _reserveExit(vaultA, PRINCIPAL);
-
-        _assertSameState(before_, "surplus buffer revert");
-        assertEq(before_.principal, PRINCIPAL, "principal kept");
-    }
-
-    function testShouldReturnSurplusWhenIdleAfterWithdrawIsOneAboveSurplusBuffer() public {
+    function testShouldRevertWhenIdleEqualsAmountPlusOffsetOnPartialExit() public {
         // given
-        _setUpProfit();
-        (uint256 value, uint256 required) = _surplusRequired(PRINCIPAL);
-        _moveIdleOutOfA(PRINCIPAL + required + 1);
-        uint256 usdcCBefore = usdc.balanceOf(address(vaultC));
-        vm.recordLogs();
-
-        // when
-        _reserveExit(vaultA, PRINCIPAL);
-
-        // then
-        (uint256 surplusAssets, uint256 exitCount) = _exitEventAssets(vm.getRecordedLogs());
-        assertEq(exitCount, 1, "one exit event");
-        assertEq(surplusAssets, value, "surplus redeemed at the modelled value");
-        assertEq(usdc.balanceOf(address(vaultC)) - usdcCBefore, PRINCIPAL, "C kept the principal only");
-        assertEq(usdc.balanceOf(address(vaultA)), required + 1, "A paid only the amount in the end");
-        assertEq(_principal(vaultA), 0, "principal zero");
-        assertEq(vaultA.balanceOf(address(vaultC)), 0, "all C shares burned");
-    }
-
-    // ---------------------------------------------------------------------------------------------------------------
-    // 3. The final check fires
-    // ---------------------------------------------------------------------------------------------------------------
-
-    function testShouldRevertWithMismatchWhenHookTakesUsdcOutOfMemberVaultDuringWithdraw() public {
-        // given: profit (a 7 wei loss does not lower C's position below the principal) and plenty of idle cash, so
-        //        both liquidity checks pass; a pre-hook on A.withdraw removes 7 wei
-        _setUpProfit();
-        _moveIdleOutOfA(PRINCIPAL + 20_000_000);
-        _setPreHook(vaultA, IERC4626.withdraw.selector, address(new IdleMoverHook(address(usdc), SINK, 7, false)));
+        uint256 amount = 40_000_000;
+        _setUpPrincipalInA();
+        _moveIdleOutOfA(amount + WITHDRAW_OFFSET);
         State memory before_ = _state();
 
         // when / then
-        vm.expectRevert(
-            abi.encodeWithSelector(
-                ReserveVaultSupplyFuseIdleBalanceMismatch.selector,
-                address(vaultA),
-                20_000_000,
-                20_000_000 - 7
-            )
-        );
+        _expectInsufficient(amount + WITHDRAW_OFFSET, amount + WITHDRAW_OFFSET);
+        _reserveExit(vaultA, amount);
+
+        _assertSameState(before_, "partial exit at the threshold");
+    }
+
+    function testShouldExitPartiallyWhenIdleIsOneAboveAmountPlusOffset() public {
+        // given
+        uint256 amount = 40_000_000;
+        _setUpPrincipalInA();
+        _moveIdleOutOfA(amount + WITHDRAW_OFFSET + 1);
+        uint256 usdcCBefore = usdc.balanceOf(address(vaultC));
+
+        // when
+        _reserveExit(vaultA, amount);
+
+        // then: the rest of the principal stays, backed by shares
+        assertEq(usdc.balanceOf(address(vaultC)) - usdcCBefore, amount, "C got the amount");
+        assertEq(usdc.balanceOf(address(vaultA)), WITHDRAW_OFFSET + 1, "A paid only the amount");
+        assertEq(_principal(vaultA), PRINCIPAL - amount, "principal lowered by the amount");
+        assertGt(vaultA.balanceOf(address(vaultC)), 0, "C keeps shares for the rest of the principal");
+    }
+
+    function testShouldRevertWhenMemberVaultHoldsNoIdleAssets() public {
+        // given: all of A's cash is parked in C
+        _setUpPrincipalInA();
+        _moveIdleOutOfA(0);
+        State memory before_ = _state();
+
+        // when / then
+        _expectInsufficient(0, PRINCIPAL + WITHDRAW_OFFSET);
+        _reserveExit(vaultA, PRINCIPAL);
+
+        _assertSameState(before_, "no idle");
+    }
+
+    // ---------------------------------------------------------------------------------------------------------------
+    // 2. A full exit in profit needs no buffer above amount + 10
+    // ---------------------------------------------------------------------------------------------------------------
+
+    function testShouldExitFullyInProfitWithIdleOneAboveAmountPlusOffset() public {
+        // given: A gained, so C's shares are worth more than the principal until the settlement trims them
+        _setUpPrincipalInA();
+        _gain(vaultA, GAIN);
+        _moveIdleOutOfA(PRINCIPAL + WITHDRAW_OFFSET + 1);
+        assertGt(vaultA.convertToAssets(vaultA.balanceOf(address(vaultC))), PRINCIPAL, "position above the principal");
+        uint256 priceBefore = _sharePrice(vaultA);
+        uint256 usdcCBefore = usdc.balanceOf(address(vaultC));
+
+        // when: idle is only one above the threshold, no 2% buffer
+        _reserveExit(vaultA, PRINCIPAL);
+
+        // then: C took exactly the principal, A pulled nothing, no share of C is left, the profit stays in A
+        assertEq(usdc.balanceOf(address(vaultC)) - usdcCBefore, PRINCIPAL, "C got exactly the principal");
+        assertEq(usdc.balanceOf(address(vaultA)), WITHDRAW_OFFSET + 1, "A paid only the amount");
+        assertEq(_principal(vaultA), 0, "principal zero");
+        assertEq(vaultA.balanceOf(address(vaultC)), 0, "no C share left");
+        assertGt(_sharePrice(vaultA), priceBefore, "the surplus of C went to the other holders");
+    }
+
+    function testShouldRevertInProfitWhenIdleEqualsAmountPlusOffset() public {
+        // given: profit does not change the threshold, it is the amount and not the value of the position
+        _setUpPrincipalInA();
+        _gain(vaultA, GAIN);
+        _moveIdleOutOfA(PRINCIPAL + WITHDRAW_OFFSET);
+        State memory before_ = _state();
+
+        // when / then
+        _expectInsufficient(PRINCIPAL + WITHDRAW_OFFSET, PRINCIPAL + WITHDRAW_OFFSET);
+        _reserveExit(vaultA, PRINCIPAL);
+
+        _assertSameState(before_, "profit at the threshold");
+    }
+
+    // ---------------------------------------------------------------------------------------------------------------
+    // 3. Final balance check: an inner hook that moves A's asset during withdraw
+    // ---------------------------------------------------------------------------------------------------------------
+
+    function testShouldRevertWithMismatchWhenInnerHookTakesAssetOutOfMemberVaultDuringWithdraw() public {
+        // given: plenty of idle cash, so the threshold passes; the inner hook of the settlement wrapper moves 7 wei
+        //        out of A on every flow selector
+        _setUpPrincipalInA();
+        _gain(vaultA, GAIN);
+        uint256 idle = 20_000_000;
+        _moveIdleOutOfA(PRINCIPAL + idle);
+        _wireSettlementHook(vaultA, _newSettlementHook(address(new IdleMoverHook(address(usdc), SINK, 7, false))));
+        State memory before_ = _state();
+
+        // when / then: expected = balance before minus the amount, actual is 7 below
+        _expectMismatch(idle, idle - 7);
         _reserveExit(vaultA, PRINCIPAL);
 
         _assertSameState(before_, "idle mismatch (out)");
     }
 
-    function testShouldRevertWithMismatchWhenHookAddsUsdcToMemberVaultDuringWithdraw() public {
-        // given: a pre-hook on A.withdraw adds 7 wei
+    function testShouldRevertWithMismatchWhenInnerHookAddsAssetToMemberVaultDuringWithdraw() public {
+        // given: the inner hook mints 7 wei into A
         _setUpPrincipalInA();
-        _moveIdleOutOfA(PRINCIPAL + 1_000_000);
-        _setPreHook(vaultA, IERC4626.withdraw.selector, address(new IdleMoverHook(address(usdc), SINK, 7, true)));
+        uint256 idle = 1_000_000;
+        _moveIdleOutOfA(PRINCIPAL + idle);
+        _wireSettlementHook(vaultA, _newSettlementHook(address(new IdleMoverHook(address(usdc), SINK, 7, true))));
         State memory before_ = _state();
 
         // when / then
-        vm.expectRevert(
-            abi.encodeWithSelector(
-                ReserveVaultSupplyFuseIdleBalanceMismatch.selector,
-                address(vaultA),
-                1_000_000,
-                1_000_000 + 7
-            )
-        );
+        _expectMismatch(idle, idle + 7);
         _reserveExit(vaultA, PRINCIPAL);
 
         _assertSameState(before_, "idle mismatch (in)");
     }
 
     // ---------------------------------------------------------------------------------------------------------------
-    // 4. Violated no-request assumption: the final check is the hard guarantee
+    // 4. Released withdraw requests: A pulls from its markets, the final check is the guarantee
     // ---------------------------------------------------------------------------------------------------------------
 
     function testShouldRevertWithMismatchWhenMemberVaultPullsForReleasedRequestShares() public {
@@ -370,13 +321,11 @@ contract ReserveVaultLiquidityGuardTest is ReserveVaultTestBase {
         PlasmaVaultGovernance(address(vaultA)).configureInstantWithdrawalFuses(list);
 
         uint256 idle0 = 150_000_000;
+        uint256 inMock = usdc.balanceOf(address(vaultA)) - idle0;
         _execute(
             vaultA,
             address(mockSupplyFuse),
-            abi.encodeCall(
-                Erc4626SupplyFuse.enter,
-                (Erc4626SupplyFuseEnterData(address(mock), usdc.balanceOf(address(vaultA)) - idle0, 0))
-            )
+            abi.encodeCall(Erc4626SupplyFuse.enter, (Erc4626SupplyFuseEnterData(address(mock), inMock, 0)))
         );
         assertEq(usdc.balanceOf(address(vaultA)), idle0, "idle of A");
 
@@ -392,25 +341,21 @@ contract ReserveVaultLiquidityGuardTest is ReserveVaultTestBase {
         withdrawManagerA.releaseFunds(block.timestamp - 1, requested);
         assertEq(withdrawManagerA.getSharesToRelease(), requested, "shares released");
 
-        // and: idle is above amount + 10 (the fuse check passes) but below the real target with the reserved shares
+        // and: idle is above amount + 10 (the fuse threshold passes) but below the real target of the vault, which
+        //      also reserves the released shares
         uint256 target = PRINCIPAL + WITHDRAW_OFFSET + (vaultA.convertToAssets(requested) * 10001) / 10000;
-        assertGt(idle0, PRINCIPAL + WITHDRAW_OFFSET, "the fuse precondition passes");
+        assertGt(idle0, PRINCIPAL + WITHDRAW_OFFSET, "the fuse threshold passes");
         assertLt(idle0, target, "A would pull for the released shares");
         State memory before_ = _state();
 
-        // when / then: A pulls from the mock during withdraw, its balance moves, the final check reverts the exit
-        vm.expectRevert(
-            abi.encodeWithSelector(
-                ReserveVaultSupplyFuseIdleBalanceMismatch.selector,
-                address(vaultA),
-                idle0 - PRINCIPAL,
-                target - PRINCIPAL
-            )
-        );
+        // when / then: A pulls from the mock during withdraw, its balance moves, the final check reverts the exit. The
+        //        balance after the pull is the target priced after the settlement, 2 wei below the target above.
+        assertApproxEqAbs(target - PRINCIPAL, 200_020_008, 2, "target before the exit");
+        _expectMismatch(idle0 - PRINCIPAL, 200_020_008);
         _reserveExit(vaultA, PRINCIPAL);
 
         _assertSameState(before_, "pull for released request");
-        assertEq(usdc.balanceOf(address(mock)), 1_111_111_111 - idle0, "mock market untouched after the revert");
+        assertEq(usdc.balanceOf(address(mock)), inMock, "mock market untouched after the revert");
     }
 
     // ---------------------------------------------------------------------------------------------------------------
@@ -419,7 +364,8 @@ contract ReserveVaultLiquidityGuardTest is ReserveVaultTestBase {
 
     function testShouldKeepFundsInLockedReserveVaultWhenMemberVaultPullsDuringStandardErc4626Exit() public {
         // given: C holds A shares through the standard ERC4626 market (not the reserve fuse); A holds C shares in its
-        //        ERC4626 market, with C on its instant-withdraw list
+        //        ERC4626 market, with C on its instant-withdraw list. C has no principal in A, so the settlement hook
+        //        is unwired: it would trim shares that C holds without principal.
         _userDeposit(USERS_DEPOSIT);
         _fundC(PRINCIPAL);
         address[] memory memberSubstrate = new address[](1);
@@ -431,6 +377,7 @@ contract ReserveVaultLiquidityGuardTest is ReserveVaultTestBase {
             address(erc4626SupplyFuse),
             abi.encodeCall(Erc4626SupplyFuse.enter, (Erc4626SupplyFuseEnterData(address(vaultA), PRINCIPAL, 0)))
         );
+        _unwireFlowHooks(vaultA);
         _configureInstantWithdrawOfAOnC();
 
         // and: A's idle is in the band [amount, amount + 10]: enough for the withdrawal, but A still tries to pull
@@ -448,7 +395,7 @@ contract ReserveVaultLiquidityGuardTest is ReserveVaultTestBase {
             abi.encodeCall(Erc4626SupplyFuse.exit, (Erc4626SupplyFuseExitData(address(vaultA), amount, 0, 0)))
         );
 
-        // then: A tried to pull from C, the attempt failed on C's lock and was reported, the withdrawal was paid from idle
+        // then: A tried to pull from C, the attempt failed on C's lock and was reported, the withdrawal came from idle
         assertEq(_countFailed(vm.getRecordedLogs()), 1, "A's pull from C failed (C is locked)");
         assertEq(usdc.balanceOf(address(vaultC)) - usdcCBefore, amount, "C received the amount from A's idle cash");
         assertEq(usdc.balanceOf(address(vaultA)), 5, "A paid from idle");
@@ -482,61 +429,5 @@ contract ReserveVaultLiquidityGuardTest is ReserveVaultTestBase {
         assertEq(usdc.balanceOf(address(vaultA)) - usdcABefore, amount, "A received the amount from C");
         assertEq(usdcCBefore - usdc.balanceOf(address(vaultC)), amount, "C paid the amount");
         assertLt(vaultC.balanceOf(address(vaultA)), sharesOfAInCBefore, "A's C shares were burned");
-    }
-
-    // ---------------------------------------------------------------------------------------------------------------
-    // 6. Characterization: a pull attempt on the locked reserve vault moves nothing and is not detected
-    // ---------------------------------------------------------------------------------------------------------------
-
-    /// @dev Profit; A parks cash in C and lists C for instant withdraw; during C's full exit the surplus `redeem` of A
-    ///      starts with a pre-hook that refreshes all of A's markets. C holds the withdrawn principal while its market
-    ///      balance is stale, so its share price is inflated, A's position in C is revalued upward, and A's real pull
-    ///      threshold for the redeem is above the one the fuse mirrors. A's idle is between the inflated value and
-    ///      the inflated value + 2%.
-    function _runRefreshingHookScenario(bool withHook_) internal returns (uint256 failedPulls, uint256 surplusAssets) {
-        _setUpProfit();
-        _configureInstantWithdrawOfAOnC();
-        if (withHook_) {
-            _setPreHook(vaultA, IERC4626.redeem.selector, address(new UpdateBalancesPreHook()));
-        }
-
-        // A parks 500 USDC in C; idle after the withdraw is just above the inflated value, below inflated + 2%
-        uint256 idleAfterWithdraw = 10_900_000;
-        _moveIdleOutOfA(PRINCIPAL + idleAfterWithdraw);
-        (uint256 value, uint256 required) = _surplusRequired(PRINCIPAL);
-        assertGt(idleAfterWithdraw, required, "the fuse check passes");
-        assertLt(value, idleAfterWithdraw, "sanity: idle above the uninflated value");
-        State memory before_ = _state();
-        vm.recordLogs();
-
-        // when
-        _reserveExit(vaultA, PRINCIPAL);
-
-        // then: the exit passed in both variants
-        Vm.Log[] memory logs = vm.getRecordedLogs();
-        uint256 exitCount;
-        (surplusAssets, exitCount) = _exitEventAssets(logs);
-        failedPulls = _countFailed(logs);
-        assertEq(exitCount, 1, "one exit event");
-        assertEq(_principal(vaultA), 0, "principal zero");
-        assertEq(usdc.balanceOf(address(vaultA)), idleAfterWithdraw, "idle of A: expected balance, no mismatch");
-        assertEq(usdc.balanceOf(address(vaultC)) - before_.usdcC, PRINCIPAL, "C kept the principal only");
-    }
-
-    function testShouldNotDetectPullAttemptOnLockedReserveVaultWhenRefreshingHookRaisesThreshold() public {
-        (uint256 failedPulls, uint256 surplusAssets) = _runRefreshingHookScenario(true);
-
-        // A tried to pull from the locked C and got nothing: the exit still passed, the pull was not detected
-        assertEq(failedPulls, 1, "A attempted a pull on locked C");
-        assertGt(surplusAssets, 10_200_000, "the surplus was revalued above the fuse's mirror");
-        assertLe(surplusAssets, 10_900_000, "A held enough idle cash to pay the revalued surplus");
-        assertGt(surplusAssets + (surplusAssets * 2) / 100, 10_900_000, "idle was within A's real pull threshold");
-    }
-
-    function testShouldNotAttemptPullWithoutRefreshingHook() public {
-        // control: the same scenario without the hook has no pull attempt at all
-        (uint256 failedPulls, ) = _runRefreshingHookScenario(false);
-
-        assertEq(failedPulls, 0, "no pull attempt without the hook");
     }
 }

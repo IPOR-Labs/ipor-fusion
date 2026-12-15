@@ -41,6 +41,12 @@ contract HyperCoreMultiMarketOrderFuseAdmissionParityTest is HyperCoreOrderAdmis
                     .selector,
                 reduceOnlyRequired: HyperCoreMultiMarketOrderFuse
                     .HyperCoreMultiMarketOrderFuseReduceOnlyRequired
+                    .selector,
+                pendingReductionNoPosition: HyperCoreMultiMarketOrderFuse
+                    .HyperCoreMultiMarketOrderFusePendingReductionNoPosition
+                    .selector,
+                pendingReductionWrongSide: HyperCoreMultiMarketOrderFuse
+                    .HyperCoreMultiMarketOrderFusePendingReductionWrongSide
                     .selector
             });
     }

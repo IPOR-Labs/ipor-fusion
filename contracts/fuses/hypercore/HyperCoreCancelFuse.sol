@@ -2,11 +2,11 @@
 pragma solidity 0.8.30;
 
 import {IFuseCommon} from "../IFuseCommon.sol";
+import {IHyperCorePendingSafeFuse} from "../../interfaces/IHyperCorePendingSafeFuse.sol";
 import {HyperCoreLib} from "./lib/HyperCoreLib.sol";
 import {HyperCoreAssetIdLib} from "./lib/HyperCoreAssetIdLib.sol";
 import {HyperCoreSupportedDexLib} from "./lib/HyperCoreSupportedDexLib.sol";
 import {HyperCoreSubstrateLib} from "./lib/HyperCoreSubstrateLib.sol";
-import {HyperCorePendingLib} from "./lib/HyperCorePendingLib.sol";
 
 /// @dev Data structure for entering the HyperCore cancel-by-oid fuse (action 10)
 struct HyperCoreCancelFuseCancelByOidData {
@@ -31,7 +31,13 @@ struct HyperCoreCancelFuseCancelByCloidData {
 /// @dev Executes in PlasmaVault storage context via delegatecall. MUST NOT contain storage variables.
 ///      Cancels create no pending record and touch no rate limit (IL-8527/IL-8543); the legacy
 ///      `Config{SettlementMode}` / `Config{WindowOrderSeconds}` keys are ignored.
-contract HyperCoreCancelFuse is IFuseCommon {
+///
+///      Cancels are allowed while a HyperCore transfer is pending (IL-9778): a cancel only removes a resting order, so
+///      it cannot open, increase or move exposure. This fuse therefore no longer refuses an action while a transfer
+///      is pending. A vault without the pending pre-hook on `execute` is no longer protected by a refusal in this
+///      fuse; the account, grant and dex checks still apply in and out of the window. Both cancel entries are
+///      declared pending-safe through `isHyperCorePendingSafe`.
+contract HyperCoreCancelFuse is IFuseCommon, IHyperCorePendingSafeFuse {
     /// @notice The address of the version of the Fuse
     address public immutable VERSION;
     /// @notice The Market ID associated with the Fuse
@@ -104,6 +110,14 @@ contract HyperCoreCancelFuse is IFuseCommon {
         emit HyperCoreCancelFuseCancelByCloid(VERSION, data_.asset, data_.cloid);
     }
 
+    /// @inheritdoc IHyperCorePendingSafeFuse
+    /// @dev Returns `true` for `enterCancelByOid` and `enterCancelByCloid`: cancelling a resting order only removes
+    ///      exposure the vault could have opened and cannot move funds, so it is safe while a transfer is pending.
+    ///      Every other selector answers `false`.
+    function isHyperCorePendingSafe(bytes4 selector_) external pure override returns (bool) {
+        return selector_ == this.enterCancelByOid.selector || selector_ == this.enterCancelByCloid.selector;
+    }
+
     /// @dev Requires the asset's dex to be supported on this chain and enabled for this market.
     function _validatePerpAssetDex(uint32 asset_) internal view {
         uint32 dex = HyperCoreAssetIdLib.perpDexOf(asset_);
@@ -115,10 +129,8 @@ contract HyperCoreCancelFuse is IFuseCommon {
         }
     }
 
-    /// @dev Shared validation for both cancel entry points.
+    /// @dev Shared validation for both cancel entry points. Does not refuse while a transfer is pending (IL-9778).
     function _validate(uint32 asset_) internal view {
-        HyperCorePendingLib.requireNotPendingAction();
-
         if (!HyperCoreLib.coreUserExists(address(this))) {
             revert HyperCoreCancelFuseAccountNotActivated();
         }

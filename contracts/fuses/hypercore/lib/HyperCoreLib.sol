@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: BUSL-1.1
 pragma solidity 0.8.30;
 
+import {ICoreWriter} from "../ext/ICoreWriter.sol";
+
 /// @title HyperCoreLib
 /// @notice Typed encoders and bounded readers for the HyperCore EVM precompiles.
 /// @dev Precompile calldata/return layouts are based on the Hyperliquid HyperEVM
@@ -24,6 +26,8 @@ library HyperCoreLib {
     /// @dev Read precompile: perp market metadata for a read index
     ///      (coin, marginTableId, szDecimals, maxLeverage, onlyIsolated)
     address internal constant PERP_ASSET_INFO_PRECOMPILE = address(0x80A);
+    /// @dev Read precompile: spot pair metadata (name and the two token indices) for a spot pair index
+    address internal constant SPOT_INFO_PRECOMPILE = address(0x80B);
     /// @dev Read precompile: spot token metadata for a token index, including EVM contract and decimal offsets
     address internal constant TOKEN_INFO_PRECOMPILE = address(0x80C);
     /// @dev Read precompile: margin summary of a user on a perp dex (accountValue, marginUsed, ntlPos, rawUsd)
@@ -38,6 +42,8 @@ library HyperCoreLib {
     address internal constant MARK_PX_PRECOMPILE = address(0x806);
     /// @dev Read precompile: current HyperCore (L1) block number
     address internal constant L1_BLOCK_NUMBER_PRECOMPILE = address(0x809);
+    /// @dev Offset added to a spot pair index to form the CoreWriter limit order asset id of that pair
+    uint32 internal constant SPOT_ASSET_OFFSET = 10_000;
     /// @dev Gas forwarded to every precompile staticcall; bounds the cost of a single read
     uint256 internal constant PRECOMPILE_GAS = 100_000;
 
@@ -68,6 +74,12 @@ library HyperCoreLib {
     /// @dev CoreWriter action: send asset between users and dexes
     ///      (destination, subAccount, sourceDex, destinationDex, token, amount)
     uint24 internal constant ACTION_SEND_ASSET = 13;
+    /// @dev CoreWriter action: set the account abstraction mode of a user (user, mode). Layout after the 4-byte header
+    ///      is `abi.encode(address user, uint8 mode)`, 68 bytes in total. Core knows three mode values: 1 disabled,
+    ///      2 unifiedAccount, 3 portfolioMargin. This library only ever encodes the disabled value.
+    uint24 internal constant ACTION_SET_ABSTRACTION = 16;
+    /// @dev Account abstraction mode value "disabled" (standard account with separate spot and perp balances)
+    uint8 internal constant ABSTRACTION_DISABLED = 1;
 
     // ---- Order parameters and units ----
     /// @dev Scale factor from a 6-decimal USD amount to 18 decimals (WAD)
@@ -122,6 +134,16 @@ library HyperCoreLib {
         ///      `accountValue` is expected to equal `rawUsd` plus the signed position values at mark price (see
         ///      README, equity identity check). Not used for NAV.
         int64 rawUsd;
+    }
+
+    /// @notice Static data of a Core spot pair (spot info precompile 0x80B).
+    /// @dev Raw precompile values, never interpreted here. The name is not a stable identifier (mainnet returns
+    ///      the pair index as text followed by a zero byte).
+    struct SpotInfo {
+        /// @dev Pair name as returned by Core
+        string name;
+        /// @dev Token indices of the pair: base token, then quote token
+        uint64[2] tokens;
     }
 
     /// @notice Static data of a Core spot token (token info precompile 0x80C).
@@ -223,6 +245,13 @@ library HyperCoreLib {
             );
     }
 
+    /// @notice Encodes a CoreWriter set-abstraction action that switches `user_` to the disabled mode
+    /// @dev There is deliberately no mode parameter: no other mode can be encoded through this library.
+    ///      The payload is the version byte, the 3-byte action id 16, the address padded to 32 bytes and the word 1.
+    function encodeSetAbstractionDisabled(address user_) internal pure returns (bytes memory) {
+        return _encode(ACTION_SET_ABSTRACTION, abi.encode(user_, ABSTRACTION_DISABLED));
+    }
+
     /// @dev Kept internal: callers can only send the typed payloads above.
     function sendRawAction(bytes memory payload_) internal {
         ICoreWriter(CORE_WRITER).sendRawAction(payload_);
@@ -242,6 +271,12 @@ library HyperCoreLib {
             result,
             (int64, uint64, uint64, int64)
         );
+    }
+
+    /// @dev `pairIndex_` is the spot pair index (not the CoreWriter asset id, which adds `SPOT_ASSET_OFFSET`).
+    function spotInfo(uint64 pairIndex_) internal view returns (SpotInfo memory info) {
+        bytes memory result = _staticRead(SPOT_INFO_PRECOMPILE, abi.encode(pairIndex_));
+        info = abi.decode(result, (SpotInfo));
     }
 
     function tokenInfo(uint64 tokenIndex_) internal view returns (TokenInfo memory info) {
@@ -387,8 +422,4 @@ library HyperCoreLib {
     function _ceilDiv(uint256 numerator_, uint256 denominator_) private pure returns (uint256) {
         return numerator_ == 0 ? 0 : (numerator_ - 1) / denominator_ + 1;
     }
-}
-
-interface ICoreWriter {
-    function sendRawAction(bytes calldata data) external;
 }

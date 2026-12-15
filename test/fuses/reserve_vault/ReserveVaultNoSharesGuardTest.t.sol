@@ -13,7 +13,6 @@ import {ReserveVaultTestBase} from "./ReserveVaultTestBase.sol";
 contract ReserveVaultNoSharesGuardTest is ReserveVaultTestBase {
     struct Snapshot {
         uint256 principal;
-        uint256 boost;
         uint256 sharesOfCInA;
         uint256 supplyA;
         uint256 assetsA;
@@ -23,15 +22,21 @@ contract ReserveVaultNoSharesGuardTest is ReserveVaultTestBase {
         uint256 assetsC;
     }
 
-    function testShouldPinReserveVaultMarketIds() public pure {
+    function testShouldPinReserveVaultMarketIds() public view {
         assertEq(IporFusionMarkets.RESERVE_VAULT, 61, "reserve vault market id");
-        assertEq(IporFusionMarkets.RESERVE_VAULT_BOOST, 62, "reserve vault boost market id");
+        assertEq(IporFusionMarkets.RESERVE_VAULT_BOOST, 62, "settlement market id");
+        assertEq(supplyFuse.MARKET_ID(), 61, "supply fuse market");
+        assertEq(balanceFuse.MARKET_ID(), 61, "balance fuse market");
+        assertEq(RESERVE_MARKET, 61, "reserve market of the harness");
+        assertEq(SETTLEMENT_MARKET, 62, "settlement market of the harness");
     }
 
     /// @dev Start check: C's shares of A leave through the standard ERC4626 fuse, the recorded principal stays
     function testShouldRevertExitWhenReserveVaultHoldsNoSharesAtStart() public {
-        // given: C lent PRINCIPAL to A and then pulled every A share out through the standard ERC4626 market
+        // given: C lent PRINCIPAL to A; the settlement hook is removed from A, so that a redeem is not preceded by a
+        // settlement that mints shares again, and C pulls every A share out through the standard ERC4626 market
         _setUpPrincipalInA();
+        _unwireFlowHooks(vaultA);
         address[] memory memberSubstrate = new address[](1);
         memberSubstrate[0] = address(vaultA);
         _addFuse(vaultC, address(erc4626SupplyFuse));
@@ -39,7 +44,10 @@ contract ReserveVaultNoSharesGuardTest is ReserveVaultTestBase {
         _execute(
             vaultC,
             address(erc4626SupplyFuse),
-            abi.encodeCall(Erc4626SupplyFuse.exit, (Erc4626SupplyFuseExitData(address(vaultA), PRINCIPAL, 0, 0)))
+            abi.encodeCall(
+                Erc4626SupplyFuse.exit,
+                (Erc4626SupplyFuseExitData(address(vaultA), type(uint256).max, 0, 0))
+            )
         );
 
         assertEq(vaultA.balanceOf(address(vaultC)), 0, "C holds no A shares");
@@ -96,7 +104,6 @@ contract ReserveVaultNoSharesGuardTest is ReserveVaultTestBase {
 
     function _snapshot() internal view returns (Snapshot memory s) {
         s.principal = _principal(vaultA);
-        s.boost = _boost(vaultA);
         s.sharesOfCInA = vaultA.balanceOf(address(vaultC));
         s.supplyA = vaultA.totalSupply();
         s.assetsA = vaultA.totalAssets();
@@ -109,7 +116,6 @@ contract ReserveVaultNoSharesGuardTest is ReserveVaultTestBase {
     function _assertSame(Snapshot memory before_, string memory label_) internal view {
         Snapshot memory after_ = _snapshot();
         assertEq(after_.principal, before_.principal, string.concat(label_, ": principal"));
-        assertEq(after_.boost, before_.boost, string.concat(label_, ": boost"));
         assertEq(after_.sharesOfCInA, before_.sharesOfCInA, string.concat(label_, ": C shares in A"));
         assertEq(after_.supplyA, before_.supplyA, string.concat(label_, ": A supply"));
         assertEq(after_.assetsA, before_.assetsA, string.concat(label_, ": A assets"));

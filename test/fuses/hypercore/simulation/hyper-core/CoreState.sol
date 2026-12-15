@@ -97,6 +97,10 @@ contract CoreState is StdCheats {
 
     mapping(address account => bool initialized) internal _initializedAccounts;
     mapping(address account => mapping(uint64 token => bool initialized)) internal _initializedSpotBalance;
+
+    /// @dev Account abstraction mode per address, set by CoreWriter action 16 (local addition). 0 means never set,
+    /// which reads as the `default` mode; 1 = disabled, 2 = unifiedAccount, 3 = portfolioMargin.
+    mapping(address account => uint8 mode) internal _accountMode;
     mapping(address account => mapping(address vault => bool initialized)) internal _initializedVaults;
 
     mapping(address account => mapping(uint32 perpIndex => bool initialized)) internal _initializedPerpPosition;
