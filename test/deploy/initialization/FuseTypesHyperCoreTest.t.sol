@@ -25,16 +25,21 @@ contract FuseTypesHyperCoreTest is Test {
         uint16[] memory ids = FuseTypes.getAllFuseIds();
         string[] memory names = FuseTypes.getAllFuseNames();
 
-        assertEq(ids.length, 115, "unexpected fuse ids count");
-        assertEq(names.length, 115, "unexpected fuse names count");
+        assertEq(ids.length, 119, "unexpected fuse ids count");
+        assertEq(names.length, 119, "unexpected fuse names count");
 
-        // ids 1..114 are contiguous at indices 0..113; id 115 is reserved (IL-8543); id 116 is last
+        // ids 1..114 are contiguous at indices 0..113; id 115 is reserved (IL-8543); id 116 is at index 114;
+        // id 117 at index 115; id 118 at index 116; ids 119 and 120 are last
         for (uint256 i = 0; i < 114; i++) {
             assertEq(ids[i], uint16(i + 1), "fuse id mismatch at index");
         }
-        assertEq(ids[114], 116, "last fuse id must be 116");
+        assertEq(ids[114], 116, "fuse id at index 114 must be 116");
+        assertEq(ids[115], 117, "fuse id at index 115 must be 117");
+        assertEq(ids[116], 118, "fuse id at index 116 must be 118");
+        assertEq(ids[117], 119, "fuse id at index 117 must be 119");
+        assertEq(ids[118], 120, "last fuse id must be 120");
 
-        string[] memory expected = new string[](115);
+        string[] memory expected = new string[](119);
         expected[0] = "AAVE_V2_BALANCE_FUSE";
         expected[1] = "AAVE_V2_SUPPLY_FUSE";
         expected[2] = "AAVE_V3_BALANCE_FUSE";
@@ -150,11 +155,19 @@ contract FuseTypesHyperCoreTest is Test {
         expected[112] = "HyperCoreBuilderFeeFuse";
         expected[113] = "HyperCoreBalanceFuse";
         expected[114] = "HyperCoreMultiMarketOrderFuse";
+        expected[115] = "HyperCoreSpotOrderFuse";
+        expected[116] = "HyperCoreAccountModeFuse";
+        expected[117] = "HyperCoreHypeBridgeFuse";
+        expected[118] = "HyperCoreHypeBridgeCreateFuse";
 
         for (uint256 i = 0; i < expected.length; i++) {
             assertEq(names[i], expected[i], "fuse name mismatch at index");
         }
-        assertEq(names[114], FuseTypes.HYPERCORE_MULTI_MARKET_ORDER_FUSE_NAME, "last fuse name mismatch");
+        assertEq(names[114], FuseTypes.HYPERCORE_MULTI_MARKET_ORDER_FUSE_NAME, "fuse name at index 114 mismatch");
+        assertEq(names[115], FuseTypes.HYPERCORE_SPOT_ORDER_FUSE_NAME, "fuse name at index 115 mismatch");
+        assertEq(names[116], FuseTypes.HYPERCORE_ACCOUNT_MODE_FUSE_NAME, "fuse name at index 116 mismatch");
+        assertEq(names[117], FuseTypes.HYPERCORE_HYPE_BRIDGE_FUSE_NAME, "fuse name at index 117 mismatch");
+        assertEq(names[118], FuseTypes.HYPERCORE_HYPE_BRIDGE_CREATE_FUSE_NAME, "last fuse name mismatch");
     }
 
     function testShouldMapHyperCoreDepositFuseIdToName() public pure {
@@ -189,6 +202,43 @@ contract FuseTypesHyperCoreTest is Test {
         _assertIdMapsToName(
             FuseTypes.HYPERCORE_MULTI_MARKET_ORDER_FUSE_ID,
             FuseTypes.HYPERCORE_MULTI_MARKET_ORDER_FUSE_NAME
+        );
+    }
+
+    function testShouldMapHyperCoreSpotOrderFuseIdToName() public pure {
+        assertEq(FuseTypes.HYPERCORE_SPOT_ORDER_FUSE_ID, 117, "spot order fuse id must be 117");
+        assertEq(FuseTypes.HYPERCORE_SPOT_ORDER_FUSE_NAME, "HyperCoreSpotOrderFuse", "spot order fuse name mismatch");
+        _assertIdMapsToName(FuseTypes.HYPERCORE_SPOT_ORDER_FUSE_ID, FuseTypes.HYPERCORE_SPOT_ORDER_FUSE_NAME);
+    }
+
+    function testShouldMapHyperCoreAccountModeFuseIdToName() public pure {
+        assertEq(FuseTypes.HYPERCORE_ACCOUNT_MODE_FUSE_ID, 118, "account mode fuse id must be 118");
+        assertEq(
+            FuseTypes.HYPERCORE_ACCOUNT_MODE_FUSE_NAME,
+            "HyperCoreAccountModeFuse",
+            "account mode fuse name mismatch"
+        );
+        _assertIdMapsToName(FuseTypes.HYPERCORE_ACCOUNT_MODE_FUSE_ID, FuseTypes.HYPERCORE_ACCOUNT_MODE_FUSE_NAME);
+    }
+
+    function testShouldMapHyperCoreHypeBridgeFuseIdsToNames() public pure {
+        assertEq(FuseTypes.HYPERCORE_HYPE_BRIDGE_FUSE_ID, 119, "hype bridge fuse id must be 119");
+        assertEq(
+            FuseTypes.HYPERCORE_HYPE_BRIDGE_FUSE_NAME,
+            "HyperCoreHypeBridgeFuse",
+            "hype bridge fuse name mismatch"
+        );
+        _assertIdMapsToName(FuseTypes.HYPERCORE_HYPE_BRIDGE_FUSE_ID, FuseTypes.HYPERCORE_HYPE_BRIDGE_FUSE_NAME);
+
+        assertEq(FuseTypes.HYPERCORE_HYPE_BRIDGE_CREATE_FUSE_ID, 120, "hype bridge create fuse id must be 120");
+        assertEq(
+            FuseTypes.HYPERCORE_HYPE_BRIDGE_CREATE_FUSE_NAME,
+            "HyperCoreHypeBridgeCreateFuse",
+            "hype bridge create fuse name mismatch"
+        );
+        _assertIdMapsToName(
+            FuseTypes.HYPERCORE_HYPE_BRIDGE_CREATE_FUSE_ID,
+            FuseTypes.HYPERCORE_HYPE_BRIDGE_CREATE_FUSE_NAME
         );
     }
 

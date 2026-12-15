@@ -4,19 +4,14 @@ pragma solidity 0.8.30;
 import {Test} from "forge-std/Test.sol";
 import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 import {IporMath} from "../../../contracts/libraries/math/IporMath.sol";
-import {TransientStorageLib} from "../../../contracts/transient_storage/TransientStorageLib.sol";
 import {ReserveVaultStorageLib} from "../../../contracts/fuses/reserve_vault/lib/ReserveVaultStorageLib.sol";
 import {ReserveVaultBoostLib} from "../../../contracts/fuses/reserve_vault/lib/ReserveVaultBoostLib.sol";
 
-/// @dev Exposes the internal functions of both libraries. The harness runs them in its own storage and transient
+/// @dev Exposes the internal functions of the libraries. The harness runs them in its own storage and transient
 ///      storage, as a reserve vault does when it delegatecalls a fuse.
 contract ReserveVaultLibsHarness {
     function principalSlot() external pure returns (bytes32) {
         return ReserveVaultStorageLib.PRINCIPAL_SLOT;
-    }
-
-    function boostBaseSlot() external pure returns (bytes32) {
-        return ReserveVaultBoostLib.BOOST_SLOT;
     }
 
     function getPrincipal(address vault_) external view returns (uint256) {
@@ -31,35 +26,6 @@ contract ReserveVaultLibsHarness {
         return ReserveVaultStorageLib.decreasePrincipal(vault_, amount_);
     }
 
-    function boostSlot(address memberVault_) external pure returns (bytes32) {
-        return ReserveVaultBoostLib.boostSlot(memberVault_);
-    }
-
-    function setBoost(address memberVault_, uint256 boost_) external {
-        ReserveVaultBoostLib.setBoost(memberVault_, boost_);
-    }
-
-    function clearBoost(address memberVault_) external {
-        ReserveVaultBoostLib.clearBoost(memberVault_);
-    }
-
-    function getBoost(address memberVault_) external view returns (uint256) {
-        return ReserveVaultBoostLib.getBoost(memberVault_);
-    }
-
-    function rawTload(bytes32 slot_) external view returns (bytes32) {
-        return TransientStorageLib.tload(slot_);
-    }
-
-    function computeBoost(
-        uint256 principal_,
-        uint256 shares_,
-        uint256 totalAssets_,
-        uint256 virtualSupply_
-    ) external pure returns (uint256) {
-        return ReserveVaultBoostLib.computeBoost(principal_, shares_, totalAssets_, virtualSupply_);
-    }
-
     function convertToUsdWadRoundUp(
         uint256 amount_,
         uint256 price_,
@@ -70,18 +36,14 @@ contract ReserveVaultLibsHarness {
     }
 }
 
-/// @dev Unit and fuzz tests of the principal ledger, the boost slot, the boost formula and the USD conversion.
+/// @dev Unit and fuzz tests of the principal ledger and the USD conversion.
 ///      foundry.toml keeps `isolate = false`: a test function is one transaction, so a transient value written by one
 ///      harness call is visible to the next call in the same test, and every test starts with empty transient storage.
 contract ReserveVaultLibsTest is Test {
     string private constant PRINCIPAL_NAMESPACE = "io.ipor.reserveVault.Principal";
-    string private constant BOOST_NAMESPACE = "io.ipor.reserveVault.Boost";
 
     address private constant VAULT_A = address(0xA11CE);
     address private constant VAULT_B = address(0xB0B);
-
-    /// @dev 10 ** decimals offset of a PlasmaVault (offset 2)
-    uint256 private constant SHARE_SCALE = 100;
 
     /// @dev 0.999873211457913207 USD in 18 decimals: a price off the 1e6 grid of a 6-decimal asset
     uint256 private constant OFF_GRID_PRICE = 999_873_211_457_913_207;
@@ -98,29 +60,6 @@ contract ReserveVaultLibsTest is Test {
 
     function testPrincipalSlotMatchesErc7201Formula() public view {
         assertEq(_harness.principalSlot(), _erc7201(PRINCIPAL_NAMESPACE));
-    }
-
-    function testBoostBaseSlotMatchesErc7201Formula() public view {
-        assertEq(_harness.boostBaseSlot(), _erc7201(BOOST_NAMESPACE));
-    }
-
-    function testFuzzBoostSlotMatchesDerivationFormula(address memberVault_) public view {
-        assertEq(_harness.boostSlot(memberVault_), keccak256(abi.encode(memberVault_, _erc7201(BOOST_NAMESPACE))));
-    }
-
-    function testFuzzBoostSlotsDifferPerMemberVault(address vaultA_, address vaultB_) public view {
-        vm.assume(vaultA_ != vaultB_);
-
-        assertNotEq(_harness.boostSlot(vaultA_), _harness.boostSlot(vaultB_));
-    }
-
-    function testBoostSlotDoesNotOverlapFuseInputsAndOutputs() public view {
-        bytes32 fuseInputsSlot = keccak256(abi.encode(VAULT_A, TransientStorageLib.TRANSIENT_STORAGE_SLOT));
-        bytes32 fuseOutputsSlot = bytes32(uint256(fuseInputsSlot) + 1);
-
-        assertNotEq(_harness.boostSlot(VAULT_A), fuseInputsSlot);
-        assertNotEq(_harness.boostSlot(VAULT_A), fuseOutputsSlot);
-        assertNotEq(_harness.boostSlot(VAULT_A), _harness.boostSlot(VAULT_B));
     }
 
     // ---------------------------------------------------------------------------------------------------------------
@@ -212,155 +151,6 @@ contract ReserveVaultLibsTest is Test {
 
         assertEq(_harness.getPrincipal(VAULT_A), remaining);
     }
-
-    // ---------------------------------------------------------------------------------------------------------------
-    // Boost in transient storage
-    // ---------------------------------------------------------------------------------------------------------------
-
-    function testBoostWriteReadClear() public {
-        bytes32 slotA = keccak256(abi.encode(VAULT_A, _erc7201(BOOST_NAMESPACE)));
-
-        assertEq(_harness.getBoost(VAULT_A), 0);
-
-        _harness.setBoost(VAULT_A, 111_111_111);
-
-        assertEq(_harness.getBoost(VAULT_A), 111_111_111);
-        assertEq(uint256(_harness.rawTload(slotA)), 111_111_111);
-        assertEq(_harness.getBoost(VAULT_B), 0);
-        assertEq(uint256(vm.load(address(_harness), slotA)), 0, "boost must not touch persistent storage");
-
-        _harness.clearBoost(VAULT_A);
-
-        assertEq(_harness.getBoost(VAULT_A), 0);
-        assertEq(uint256(_harness.rawTload(slotA)), 0);
-    }
-
-    function testBoostOverwriteKeepsOtherVaults() public {
-        _harness.setBoost(VAULT_A, 1);
-        _harness.setBoost(VAULT_B, 2);
-        _harness.setBoost(VAULT_A, 3);
-
-        assertEq(_harness.getBoost(VAULT_A), 3);
-        assertEq(_harness.getBoost(VAULT_B), 2);
-
-        _harness.clearBoost(VAULT_A);
-
-        assertEq(_harness.getBoost(VAULT_A), 0);
-        assertEq(_harness.getBoost(VAULT_B), 2);
-    }
-
-    function testBoostIsVisibleOnlyInTheWriterContext() public {
-        ReserveVaultLibsHarness otherContext = new ReserveVaultLibsHarness();
-
-        _harness.setBoost(VAULT_A, 111_111_111);
-
-        assertEq(otherContext.getBoost(VAULT_A), 0);
-        assertEq(_harness.getBoost(VAULT_A), 111_111_111);
-    }
-
-    // ---------------------------------------------------------------------------------------------------------------
-    // Boost formula
-    // ---------------------------------------------------------------------------------------------------------------
-
-    /// @dev Integer model of the member vault (PlasmaVault conversions, decimals offset 2, one virtual asset, zero fees):
-    ///      users deposit 1 011.111111 USDC, the reserve vault deposits 100 USDC, then the member vault loses
-    ///      111.111111 USDC and holds 1 000 USDC of real assets; the reserve vault's shares are worth 90 USDC.
-    function testComputeBoostBriefLossCase() public view {
-        uint256 supply;
-        uint256 totalAssets;
-
-        uint256 userShares = _toShares(1_011_111_111, supply, totalAssets, Math.Rounding.Floor);
-        supply += userShares;
-        totalAssets += 1_011_111_111;
-
-        uint256 reserveShares = _toShares(100_000_000, supply, totalAssets, Math.Rounding.Floor);
-        supply += reserveShares;
-        totalAssets += 100_000_000;
-        assertEq(reserveShares, 10_000_000_000, "reserve vault shares");
-
-        totalAssets -= 111_111_111;
-        assertEq(totalAssets, 1_000_000_000, "real assets after the loss");
-        assertEq(_toAssets(1e8, supply, totalAssets, Math.Rounding.Floor), 900_000, "share price before the boost");
-        assertEq(_toAssets(reserveShares, supply, totalAssets, Math.Rounding.Floor), 90_000_000, "reserve position");
-        assertEq(_toAssets(userShares, supply, totalAssets, Math.Rounding.Floor), 910_000_000, "other holders");
-
-        uint256 principal = 100_000_000;
-        uint256 virtualSupply = _toShares(totalAssets + 1, supply, totalAssets, Math.Rounding.Floor);
-        assertEq(virtualSupply, supply + SHARE_SCALE, "D = supply + virtual shares");
-
-        uint256 boost = _harness.computeBoost(principal, reserveShares, totalAssets, virtualSupply);
-
-        assertEq(boost, 111_111_111, "boost");
-        assertEq(_toAssets(reserveShares, supply, totalAssets + boost, Math.Rounding.Floor), 100_000_000);
-        assertEq(_toAssets(reserveShares, supply, totalAssets + boost - 1, Math.Rounding.Floor), 99_999_999);
-        assertEq(_toAssets(1e8, supply, totalAssets + boost, Math.Rounding.Floor), 1_000_000, "share price in window");
-
-        // the member vault books exactly the boost back from USD, at a price on and off the 1e6 grid
-        assertEq(_bookedByVault(_harness.convertToUsdWadRoundUp(boost, 1e8, 8, 6), 1e8, 8, 6), boost);
-        assertEq(
-            _bookedByVault(_harness.convertToUsdWadRoundUp(boost, OFF_GRID_PRICE, 18, 6), OFF_GRID_PRICE, 18, 6),
-            boost
-        );
-
-        // withdrawing the principal in the window burns every reserve share (previewWithdraw rounds up)
-        uint256 burned = _toShares(principal, supply, totalAssets + boost, Math.Rounding.Ceil);
-        assertEq(burned, reserveShares, "burned shares");
-
-        supply -= burned;
-        totalAssets -= principal;
-        assertEq(totalAssets, 900_000_000, "real assets after the exit");
-        assertEq(_toAssets(1e8, supply, totalAssets, Math.Rounding.Floor), 890_109, "share price after the exit");
-        assertEq(_toAssets(userShares, supply, totalAssets, Math.Rounding.Floor), 900_000_000, "other holders after");
-    }
-
-    function testFuzzComputeBoostIsTightForLoss(
-        uint256 shares_,
-        uint256 otherShares_,
-        uint256 totalAssets_,
-        uint256 shortfall_
-    ) public view {
-        uint256 shares = bound(shares_, 1, 1e36);
-        uint256 virtualSupply = shares + bound(otherShares_, 1, 1e38);
-        uint256 totalAssets = bound(totalAssets_, 0, 1e30);
-        uint256 value = _valueOf(shares, totalAssets, virtualSupply);
-        uint256 principal = value + bound(shortfall_, 1, 1e30);
-
-        uint256 boost = _harness.computeBoost(principal, shares, totalAssets, virtualSupply);
-
-        assertGe(boost, 1, "a loss always needs a boost");
-        assertGe(_valueOf(shares, totalAssets + boost, virtualSupply), principal, "boost covers the principal");
-        assertLt(_valueOf(shares, totalAssets + boost - 1, virtualSupply), principal, "boost - 1 does not");
-    }
-
-    function testFuzzComputeBoostIsZeroWithoutLoss(
-        uint256 shares_,
-        uint256 otherShares_,
-        uint256 totalAssets_,
-        uint256 principal_
-    ) public view {
-        uint256 shares = bound(shares_, 1, 1e36);
-        uint256 virtualSupply = shares + bound(otherShares_, 1, 1e38);
-        uint256 totalAssets = bound(totalAssets_, 0, 1e30);
-        uint256 value = _valueOf(shares, totalAssets, virtualSupply);
-        uint256 principal = bound(principal_, 0, value);
-
-        assertEq(_harness.computeBoost(principal, shares, totalAssets, virtualSupply), 0);
-    }
-
-    function testComputeBoostAtTheLossBoundary() public view {
-        // 1e10 of 111 111 111 200 virtual shares at 1 000 000 000 total assets are worth 90 000 000
-        assertEq(_harness.computeBoost(90_000_000, 10_000_000_000, 1_000_000_000, 111_111_111_200), 0);
-        assertEq(_harness.computeBoost(90_000_001, 10_000_000_000, 1_000_000_000, 111_111_111_200), 11);
-        assertEq(_harness.computeBoost(0, 1, 0, 100), 0);
-    }
-
-    function testComputeBoostZeroSharesReverts() public {
-        vm.expectRevert(abi.encodeWithSelector(ReserveVaultBoostLib.ReserveVaultBoostZeroShares.selector));
-        _harness.computeBoost(100_000_000, 0, 1_000_000_000, 111_111_111_200);
-    }
-
-    // ---------------------------------------------------------------------------------------------------------------
-    // USD conversion rounded up
     // ---------------------------------------------------------------------------------------------------------------
 
     function testFuzzUsdRoundUpBoundsUpTo18Decimals(
@@ -563,37 +353,6 @@ contract ReserveVaultLibsTest is Test {
     /// @dev Spreads prices over orders of magnitude, from 10^-priceDecimals USD to about 10^13 USD
     function _price(uint256 mantissa_, uint256 exponent_, uint256 priceDecimals_) private pure returns (uint256) {
         return bound(mantissa_, 1, 1e9) * 10 ** bound(exponent_, 0, priceDecimals_ + 4);
-    }
-
-    /// @dev floor(shares * (totalAssets + 1) / virtualSupply): the member vault's value of the shares (maxWithdraw)
-    function _valueOf(uint256 shares_, uint256 totalAssets_, uint256 virtualSupply_) private pure returns (uint256) {
-        return (shares_ * (totalAssets_ + 1)) / virtualSupply_;
-    }
-
-    /// @dev PlasmaVault conversion of assets to shares with decimals offset 2 and zero fees
-    function _toShares(
-        uint256 assets_,
-        uint256 supply_,
-        uint256 totalAssets_,
-        Math.Rounding rounding_
-    ) private pure returns (uint256) {
-        return
-            supply_ == 0
-                ? assets_ * SHARE_SCALE
-                : Math.mulDiv(assets_, supply_ + SHARE_SCALE, totalAssets_ + 1, rounding_);
-    }
-
-    /// @dev PlasmaVault conversion of shares to assets with decimals offset 2 and zero fees
-    function _toAssets(
-        uint256 shares_,
-        uint256 supply_,
-        uint256 totalAssets_,
-        Math.Rounding rounding_
-    ) private pure returns (uint256) {
-        return
-            supply_ == 0
-                ? Math.mulDiv(shares_, 1, SHARE_SCALE, rounding_)
-                : Math.mulDiv(shares_, totalAssets_ + 1, supply_ + SHARE_SCALE, rounding_);
     }
 
     function _erc7201(string memory namespace_) private pure returns (bytes32) {

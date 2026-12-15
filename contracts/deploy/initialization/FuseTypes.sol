@@ -354,8 +354,20 @@ library FuseTypes {
     uint16 public constant HYPERCORE_MULTI_MARKET_ORDER_FUSE_ID = 116;
     string public constant HYPERCORE_MULTI_MARKET_ORDER_FUSE_NAME = "HyperCoreMultiMarketOrderFuse";
 
+    uint16 public constant HYPERCORE_SPOT_ORDER_FUSE_ID = 117;
+    string public constant HYPERCORE_SPOT_ORDER_FUSE_NAME = "HyperCoreSpotOrderFuse";
+
+    uint16 public constant HYPERCORE_ACCOUNT_MODE_FUSE_ID = 118;
+    string public constant HYPERCORE_ACCOUNT_MODE_FUSE_NAME = "HyperCoreAccountModeFuse";
+
+    uint16 public constant HYPERCORE_HYPE_BRIDGE_FUSE_ID = 119;
+    string public constant HYPERCORE_HYPE_BRIDGE_FUSE_NAME = "HyperCoreHypeBridgeFuse";
+
+    uint16 public constant HYPERCORE_HYPE_BRIDGE_CREATE_FUSE_ID = 120;
+    string public constant HYPERCORE_HYPE_BRIDGE_CREATE_FUSE_NAME = "HyperCoreHypeBridgeCreateFuse";
+
     function getAllFuseIds() internal pure returns (uint16[] memory) {
-        uint16[] memory fuseIds = new uint16[](115);
+        uint16[] memory fuseIds = new uint16[](119);
         fuseIds[0] = AAVE_V2_BALANCE_FUSE_ID;
         fuseIds[1] = AAVE_V2_SUPPLY_FUSE_ID;
         fuseIds[2] = AAVE_V3_BALANCE_FUSE_ID;
@@ -471,11 +483,15 @@ library FuseTypes {
         fuseIds[112] = HYPERCORE_BUILDER_FEE_FUSE_ID;
         fuseIds[113] = HYPERCORE_BALANCE_FUSE_ID;
         fuseIds[114] = HYPERCORE_MULTI_MARKET_ORDER_FUSE_ID;
+        fuseIds[115] = HYPERCORE_SPOT_ORDER_FUSE_ID;
+        fuseIds[116] = HYPERCORE_ACCOUNT_MODE_FUSE_ID;
+        fuseIds[117] = HYPERCORE_HYPE_BRIDGE_FUSE_ID;
+        fuseIds[118] = HYPERCORE_HYPE_BRIDGE_CREATE_FUSE_ID;
         return fuseIds;
     }
 
     function getAllFuseNames() internal pure returns (string[] memory) {
-        string[] memory fuseNames = new string[](115);
+        string[] memory fuseNames = new string[](119);
         fuseNames[0] = AAVE_V2_BALANCE_FUSE_NAME;
         fuseNames[1] = AAVE_V2_SUPPLY_FUSE_NAME;
         fuseNames[2] = AAVE_V3_BALANCE_FUSE_NAME;
@@ -591,6 +607,10 @@ library FuseTypes {
         fuseNames[112] = HYPERCORE_BUILDER_FEE_FUSE_NAME;
         fuseNames[113] = HYPERCORE_BALANCE_FUSE_NAME;
         fuseNames[114] = HYPERCORE_MULTI_MARKET_ORDER_FUSE_NAME;
+        fuseNames[115] = HYPERCORE_SPOT_ORDER_FUSE_NAME;
+        fuseNames[116] = HYPERCORE_ACCOUNT_MODE_FUSE_NAME;
+        fuseNames[117] = HYPERCORE_HYPE_BRIDGE_FUSE_NAME;
+        fuseNames[118] = HYPERCORE_HYPE_BRIDGE_CREATE_FUSE_NAME;
         return fuseNames;
     }
 }

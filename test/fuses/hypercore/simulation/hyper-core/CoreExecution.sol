@@ -24,6 +24,9 @@ contract CoreExecution is CoreView {
 
     using EnumerableSet for EnumerableSet.UintSet;
 
+    /// @dev Sender-side fee of a HYPE bridge-out in HyperCore wei (see `setHypeBridgeOutFee`).
+    uint64 internal _hypeBridgeOutFee;
+
     function _getKey(address user, uint32 perpIndex) internal pure returns (bytes32) {
         return bytes32((uint256(uint160(user)) << 32) | uint256(perpIndex));
     }
@@ -96,6 +99,17 @@ contract CoreExecution is CoreView {
         PrecompileLib.PerpAssetInfo memory perpInfo = PrecompileLib.perpAssetInfo(perpIndex);
         action.sz = scale(action.sz, 8, perpInfo.szDecimals);
 
+        // Local modification (IL-9778, VENDORED.md item 7): reduce-only semantics as measured on HyperCore mainnet.
+        if (action.reduceOnly) {
+            int64 szi = position.szi;
+            bool reduces = (szi < 0 && action.isBuy) || (szi > 0 && !action.isBuy);
+            // No position or the position's own side: rejected (reduceOnlyRejected), no fill.
+            if (!reduces) return;
+            // Opposite side: fills at most |position|, never flips.
+            uint64 absSzi = szi < 0 ? uint64(-szi) : uint64(szi);
+            if (action.sz > absSzi) action.sz = absSzi;
+        }
+
         if (!isolated) {
             if (action.isBuy) {
                 if (normalizedMarkPx <= action.limitPx) {
@@ -142,18 +156,14 @@ contract CoreExecution is CoreView {
                 uint64 avgEntryPrice = _accounts[sender].positions[perpIndex].entryNtl / uint64(-szi);
                 int64 pnl = int64(action.sz) * (int64(avgEntryPrice) - int64(_markPx));
 
-                _accounts[sender].perpBalance[dex] = pnl > 0
-                    ? _accounts[sender].perpBalance[dex] + uint64(pnl)
-                    : _accounts[sender].perpBalance[dex] - uint64(-pnl);
+                _bookRealizedPnl(sender, dex, pnl);
 
                 _accounts[sender].positions[perpIndex].szi = newSzi;
                 _accounts[sender].positions[perpIndex].entryNtl = uint64(-newSzi) * avgEntryPrice;
             } else {
                 uint64 avgEntryPrice = _accounts[sender].positions[perpIndex].entryNtl / uint64(-szi);
                 int64 pnl = int64(-szi) * (int64(avgEntryPrice) - int64(_markPx));
-                _accounts[sender].perpBalance[dex] = pnl > 0
-                    ? _accounts[sender].perpBalance[dex] + uint64(pnl)
-                    : _accounts[sender].perpBalance[dex] - uint64(-pnl);
+                _bookRealizedPnl(sender, dex, pnl);
 
                 uint64 newLongSize = uint64(newSzi);
 
@@ -200,18 +210,14 @@ contract CoreExecution is CoreView {
                 uint64 avgEntryPrice = _accounts[sender].positions[perpIndex].entryNtl / uint64(szi);
                 int64 pnl = int64(action.sz) * (int64(_markPx) - int64(avgEntryPrice));
 
-                _accounts[sender].perpBalance[dex] = pnl > 0
-                    ? _accounts[sender].perpBalance[dex] + uint64(pnl)
-                    : _accounts[sender].perpBalance[dex] - uint64(-pnl);
+                _bookRealizedPnl(sender, dex, pnl);
 
                 _accounts[sender].positions[perpIndex].szi = newSzi;
                 _accounts[sender].positions[perpIndex].entryNtl = uint64(newSzi) * avgEntryPrice;
             } else {
                 uint64 avgEntryPrice = _accounts[sender].positions[perpIndex].entryNtl / uint64(szi);
                 int64 pnl = int64(szi) * (int64(_markPx) - int64(avgEntryPrice));
-                _accounts[sender].perpBalance[dex] = pnl > 0
-                    ? _accounts[sender].perpBalance[dex] + uint64(pnl)
-                    : _accounts[sender].perpBalance[dex] - uint64(-pnl);
+                _bookRealizedPnl(sender, dex, pnl);
 
                 uint64 newShortSize = uint64(-newSzi);
 
@@ -302,7 +308,8 @@ contract CoreExecution is CoreView {
             } else {
                 _executeSpotSell(sender, baseToken, quoteToken, baseWeiDecimals, spotPx, orderSz);
             }
-        } else {
+        } else if (action.encodedTif != 3) {
+            // IOC (encodedTif 3) that cannot execute immediately is dropped; GTC and ALO rest in the book
             _pendingOrders.push(PendingOrder({sender: sender, action: action}));
         }
     }
@@ -318,18 +325,18 @@ contract CoreExecution is CoreView {
         uint64 amountIn = SafeCast.toUint64(uint256(orderSz) * uint256(spotPx) / 1e8);
         uint64 amountOut = scale(orderSz, 8, baseWeiDecimals);
 
-        uint64 totalDebit = amountIn;
-        if (spotMakerFee > 0) {
-            totalDebit =
-                SafeCast.toUint64(uint256(amountIn) + ((uint256(amountIn) * uint256(spotMakerFee)) / FEE_DENOMINATOR));
-        }
-
-        if (_accounts[sender].spot[quoteToken] < totalDebit) {
+        if (_accounts[sender].spot[quoteToken] < amountIn) {
             revert("insufficient balance");
         }
 
-        _accounts[sender].spot[quoteToken] -= totalDebit;
-        _accounts[sender].spot[baseToken] += amountOut;
+        // the buy fee is taken in the received base token, the quote debit carries no fee
+        uint64 netOut = amountOut;
+        if (spotMakerFee > 0) {
+            netOut = amountOut - SafeCast.toUint64((uint256(amountOut) * uint256(spotMakerFee)) / FEE_DENOMINATOR);
+        }
+
+        _accounts[sender].spot[quoteToken] -= amountIn;
+        _accounts[sender].spot[baseToken] += netOut;
     }
 
     function _executeSpotSell(
@@ -404,6 +411,15 @@ contract CoreExecution is CoreView {
 
         address systemAddress = CoreWriterLib.getSystemAddress(action.token);
 
+        if (
+            action.destination == systemAddress &&
+            action.token == HLConstants.hypeTokenIndex() &&
+            uint256(action._wei) + _hypeBridgeOutFee > _accounts[sender].spot[action.token]
+        ) {
+            // the sender-side fee is charged on top of the amount; an unaffordable action is dropped
+            revert("insufficient balance");
+        }
+
         _accounts[sender].spot[action.token] -= action._wei;
 
         if (action.destination != systemAddress) {
@@ -411,10 +427,14 @@ contract CoreExecution is CoreView {
         } else {
             uint256 transferAmount;
             if (action.token == HLConstants.hypeTokenIndex()) {
+                _accounts[sender].spot[action.token] -= _hypeBridgeOutFee;
                 transferAmount = uint256(action._wei) * 1e10;
                 deal(systemAddress, systemAddress.balance + transferAmount);
                 vm.startPrank(systemAddress);
-                (bool success,) = address(sender).call{value: transferAmount, gas: 30000}("");
+                // The system transaction has a 30 000 gas limit and a zero gas price (measured on mainnet). A call
+                // with value adds a 2 300 gas stipend on top of the gas given here, so a limit of 6 700 gives the
+                // receiver 9 000 gas in total, which is what the delivery leaves after the 21 000 base cost.
+                (bool success, ) = address(sender).call{value: transferAmount, gas: 6700}("");
                 if (!success) {
                     revert("transfer failed");
                 }
@@ -497,6 +517,57 @@ contract CoreExecution is CoreView {
             _accounts[sender].perpBalance[action.source_dex] -= perpAmount;
             _accounts[action.destination].perpBalance[action.destination_dex] += perpAmount;
         }
+    }
+
+    /// @dev Local addition: CoreWriter action 16 (set account abstraction). Only the sender's own account is
+    /// changed, and only to 1 (disabled), 2 (unifiedAccount) or 3 (portfolioMargin); any other value or another
+    /// account is ignored (the sender-only rule is assumed from the documentation; no mainnet run sent action 16
+    /// for another account). Measured on HyperEVM mainnet with no open position: switching from default to
+    /// unifiedAccount moves the perp USDC to spot, and switching back to disabled does not move it back. The model
+    /// moves the whole default-dex perp balance, including margin backing open positions (not measured with open
+    /// positions). The same move is modelled for portfolioMargin (not measured).
+    function executeSetAbstraction(address sender, address user, uint8 mode) public {
+        if (user != sender || mode < 1 || mode > 3) {
+            return;
+        }
+
+        uint8 previousMode = _accountMode[user];
+        _accountMode[user] = mode;
+
+        if (mode >= 2 && previousMode < 2 && _accounts[user].activated) {
+            _moveDefaultDexPerpUsdcToSpot(user);
+        }
+    }
+
+    function _moveDefaultDexPerpUsdcToSpot(address user) internal {
+        _creditSpotUsdc(user, 0); // runs the lazy account initializer before any balance is read
+        uint64 perpUsdc = _accounts[user].perpBalance[HLConstants.DEFAULT_PERP_DEX];
+        if (perpUsdc == 0) {
+            return;
+        }
+        _accounts[user].perpBalance[HLConstants.DEFAULT_PERP_DEX] = 0;
+        _creditSpotUsdc(user, fromPerp(perpUsdc));
+    }
+
+    function _creditSpotUsdc(address user, uint64 amount) internal initAccountWithToken(user, USDC_TOKEN_INDEX) {
+        _accounts[user].spot[USDC_TOKEN_INDEX] += amount;
+    }
+
+    /// @dev Local addition: books a realized perp result. In the unified and portfolio margin modes a positive
+    /// result lands on spot USDC (shared balance, modelled from the Hyperliquid documentation, not measured under
+    /// trading); a loss and every result in the default and disabled modes go through the perp balance as before.
+    /// Simplification: in modes 2 and 3 a loss and every fee are still taken from the perp balance, which the
+    /// switch to those modes empties, so a test must restore a perp balance by hand before trading in those modes.
+    /// With `revertOnFailure` false a failing order is dropped silently.
+    function _bookRealizedPnl(address sender, uint32 dex, int64 pnl) internal {
+        if (pnl > 0 && _accountMode[sender] >= 2) {
+            _creditSpotUsdc(sender, fromPerp(uint64(pnl)));
+            return;
+        }
+
+        _accounts[sender].perpBalance[dex] = pnl > 0
+            ? _accounts[sender].perpBalance[dex] + uint64(pnl)
+            : _accounts[sender].perpBalance[dex] - uint64(-pnl);
     }
 
     function executeUsdClassTransfer(address sender, UsdClassTransferAction memory action)
@@ -641,6 +712,13 @@ contract CoreExecution is CoreView {
 
     function setMarkPx(uint32 perp, uint64 markPx) public {
         _perpMarkPrice[perp] = markPx;
+    }
+
+    /// @dev Local addition: sender-side fee of a HYPE bridge-out (spotSend to the HYPE system address), in HyperCore
+    ///      wei, charged in HYPE on top of the sent amount. The default 0 is the value measured on HyperEVM mainnet
+    ///      on 2026-12-09; the setter lets tests check fees below, equal to and above a transfer amount.
+    function setHypeBridgeOutFee(uint64 feeWei) public {
+        _hypeBridgeOutFee = feeWei;
     }
 
     /// @dev Local addition (IL-8534): pins the oracle price independently of the mark price.

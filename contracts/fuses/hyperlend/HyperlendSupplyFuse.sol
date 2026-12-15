@@ -10,6 +10,7 @@ import {TypeConversionLib} from "../../libraries/TypeConversionLib.sol";
 import {TransientStorageLib} from "../../transient_storage/TransientStorageLib.sol";
 import {IFuseCommon} from "../IFuseCommon.sol";
 import {IFuseInstantWithdraw} from "../IFuseInstantWithdraw.sol";
+import {IHyperCorePendingSafeFuse} from "../../interfaces/IHyperCorePendingSafeFuse.sol";
 import {IHyperlendPool} from "./ext/IHyperlendPool.sol";
 import {IHyperlendPoolAddressesProvider} from "./ext/IHyperlendPoolAddressesProvider.sol";
 import {IHyperlendPoolDataProvider} from "./ext/IHyperlendPoolDataProvider.sol";
@@ -37,7 +38,7 @@ struct HyperlendSupplyFuseExitData {
 /// @dev Supply is never blocked by the cap. A withdrawal checks the cap only when the collateral flag of the asset
 ///      was on before the withdrawal; withdrawing a deposit without the flag changes neither collateral nor debt.
 /// @author IPOR Labs
-contract HyperlendSupplyFuse is IFuseCommon, IFuseInstantWithdraw {
+contract HyperlendSupplyFuse is IFuseCommon, IFuseInstantWithdraw, IHyperCorePendingSafeFuse {
     using SafeERC20 for ERC20;
 
     /// @notice The address of the version of the Fuse
@@ -91,6 +92,20 @@ contract HyperlendSupplyFuse is IFuseCommon, IFuseInstantWithdraw {
         MARKET_ID = marketId_;
         HYPERLEND_POOL_ADDRESSES_PROVIDER = poolAddressesProvider_;
         MAX_LTV = maxLtv_;
+    }
+
+    /// @inheritdoc IHyperCorePendingSafeFuse
+    /// @dev Answers `true` only for `enter` (supply). Supplying adds collateral and cannot raise debt, so a top-up of
+    ///      an existing buffer improves the health of a position that is already open while a HyperCore transfer is
+    ///      pending. A first supply from a zero balance creates the aToken position, and Hyperlend turns the collateral
+    ///      flag on by itself, which cannot be undone through the entry contract in the window (the collateral fuse has
+    ///      no marker). In a HyperCore to EVM bridge window a supply of the bridged token moves the underlying out of
+    ///      the vault, so, like a plain repay, it delays settlement until the timeout. Every other selector answers `false`: `exit` and
+    ///      `instantWithdraw` remove collateral, and `enterTransient` and `exitTransient` are not entry functions of
+    ///      a forwarded action. Note that `HyperlendBorrowFuse.enter` shares the selector of this `enter`, which is why
+    ///      the answer comes from the fuse code and not from the selector alone.
+    function isHyperCorePendingSafe(bytes4 selector_) external pure override returns (bool) {
+        return selector_ == this.enter.selector;
     }
 
     /// @notice Enters (supplies) assets to the Hyperlend protocol

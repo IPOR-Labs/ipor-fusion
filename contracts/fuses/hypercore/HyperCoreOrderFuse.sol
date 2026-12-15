@@ -2,6 +2,7 @@
 pragma solidity 0.8.30;
 
 import {IFuseCommon} from "../IFuseCommon.sol";
+import {IHyperCorePendingSafeFuse} from "../../interfaces/IHyperCorePendingSafeFuse.sol";
 import {HyperCoreLib} from "./lib/HyperCoreLib.sol";
 import {HyperCoreAssetIdLib} from "./lib/HyperCoreAssetIdLib.sol";
 import {HyperCoreSupportedDexLib} from "./lib/HyperCoreSupportedDexLib.sol";
@@ -34,7 +35,13 @@ struct HyperCoreOrderFuseEnterData {
 ///      Orders always settle TIMING-style (IL-8527/IL-8543): no pending record, only a one-order-per-Core-L1-block
 ///      rate limit (`recordTimingOrder`). The legacy `Config{SettlementMode}` / `Config{WindowOrderSeconds}` keys
 ///      are ignored.
-contract HyperCoreOrderFuse is IFuseCommon {
+///
+///      While a HyperCore transfer is pending (IL-9778) only a risk-reducing order passes: a reduce-only order against
+///      a non-zero position (a buy against a short, a sell against a long). An order without `reduceOnly` is refused
+///      with `HyperCoreActionPending` as before. `enter` is declared pending-safe through `isHyperCorePendingSafe`, so
+///      the `HyperCorePendingSafeExecutor` forwards it in the window; the argument-level rule above is enforced here at
+///      execution time. Outside the window the order admission is unchanged.
+contract HyperCoreOrderFuse is IFuseCommon, IHyperCorePendingSafeFuse {
     /// @notice The address of the version of the Fuse
     address public immutable VERSION;
     /// @notice The Market ID associated with the Fuse
@@ -97,6 +104,15 @@ contract HyperCoreOrderFuse is IFuseCommon {
     /// @notice Thrown when the grant requires reduce-only but the order did not set it
     error HyperCoreOrderFuseReduceOnlyRequired();
 
+    /// @notice Thrown when a reduce-only order is sent while a HyperCore transfer is pending and the vault holds no
+    ///         position in `asset` (IL-9778)
+    error HyperCoreOrderFusePendingReductionNoPosition(uint32 asset);
+
+    /// @notice Thrown when a reduce-only order is sent while a HyperCore transfer is pending and it is on the side of
+    ///         the vault's position in `asset` (a sell against a short or a buy against a long), so it cannot reduce
+    ///         it (IL-9778). `szi` is the signed position size read from HyperCore (`szDecimals` units).
+    error HyperCoreOrderFusePendingReductionWrongSide(uint32 asset, int64 szi, bool isBuy);
+
     /// @notice Constructor for HyperCoreOrderFuse
     /// @param marketId_ The Market ID associated with the Fuse
     constructor(uint256 marketId_) {
@@ -111,6 +127,11 @@ contract HyperCoreOrderFuse is IFuseCommon {
     /// @param data_ Enter data describing the order
     /// @dev @custom:revert HyperCorePreHooksNotWired When the order is not reduce-only and the six share-priced
     ///      selectors are not all wired to one HyperCoreCapitalFlowPreHook (IL-8529)
+    /// @dev @custom:revert HyperCoreActionPending When the order is not reduce-only and a HyperCore transfer is pending
+    /// @dev @custom:revert HyperCoreOrderFusePendingReductionNoPosition When the order is reduce-only, a transfer is
+    ///      pending and the vault holds no position in the asset (IL-9778)
+    /// @dev @custom:revert HyperCoreOrderFusePendingReductionWrongSide When the order is reduce-only, a transfer is
+    ///      pending and the order is on the side of the position (IL-9778)
     function enter(HyperCoreOrderFuseEnterData memory data_) public {
         _validate(data_);
 
@@ -142,12 +163,30 @@ contract HyperCoreOrderFuse is IFuseCommon {
         );
     }
 
+    /// @inheritdoc IHyperCorePendingSafeFuse
+    /// @dev Returns `true` only for `enter`: in the window `enter` admits nothing but a reduce-only order against the
+    ///      vault's position (see `_validate`), so it can only reduce exposure. Every other selector answers `false`.
+    function isHyperCorePendingSafe(bytes4 selector_) external pure override returns (bool) {
+        return selector_ == this.enter.selector;
+    }
+
     /// @dev Runs all pre-send checks for `enter`.
     ///      Factored out of `enter` to keep its stack shallow (Solidity "stack too deep" without via-ir).
+    ///
+    ///      While a HyperCore transfer is pending (IL-9778): an order without `reduceOnly` reverts first, with
+    ///      `HyperCoreActionPending`, as before. A reduce-only order goes through every other check below, which keep
+    ///      their precedence, and then `_validatePendingReduction` requires a non-zero position on the opposite side.
+    ///      The position read from the HyperCore precompile can be a few seconds old, so that check is only a filter
+    ///      against obviously useless orders; the protection is the reduce-only semantics on the Core side, which never
+    ///      lets a reduce-only order open or flip a position. Checked live on HyperEVM mainnet on 2026-12-03 (native
+    ///      HYPE perp, test vault): Core rejected reduce-only orders without a position and on the position's side,
+    ///      and trimmed a larger opposite reduce-only order to the position size, so no size cap is applied here.
     /// @dev @custom:revert HyperCorePreHooksNotWired When the order is not reduce-only and the CapitalFlow pre-hook
     ///      wiring check fails (IL-8529)
     function _validate(HyperCoreOrderFuseEnterData memory data_) internal view {
-        HyperCorePendingLib.requireNotPendingAction();
+        if (!data_.reduceOnly) {
+            HyperCorePendingLib.requireNotPendingAction();
+        }
 
         if (!HyperCoreLib.coreUserExists(address(this))) {
             revert HyperCoreOrderFuseAccountNotActivated();
@@ -189,6 +228,29 @@ contract HyperCoreOrderFuse is IFuseCommon {
         }
 
         _validatePositionCap(data_);
+
+        // IL-9778: in the pending window a reduce-only order must be against an existing position.
+        if (data_.reduceOnly && HyperCorePendingLib.isActionPending()) {
+            _validatePendingReduction(data_);
+        }
+    }
+
+    /// @dev IL-9778 pending-window rule for reduce-only orders: the vault must hold a non-zero position in the asset
+    ///      and the order must be on the opposite side (a buy against a short, a sell against a long). The position
+    ///      is read like in `_validatePositionCap` (0x800 for native perps, 0x813 for HIP-3). No size rule: Core trims
+    ///      a reduce-only order larger than the position to the position size (live check of 2026-12-03).
+    function _validatePendingReduction(HyperCoreOrderFuseEnterData memory data_) internal view {
+        uint32 readIndex = HyperCoreAssetIdLib.readIndexOf(data_.asset);
+        int64 szi = HyperCoreAssetIdLib.isNativePerpAsset(data_.asset)
+            ? HyperCoreLib.position(address(this), readIndex).szi
+            : HyperCoreLib.position2(address(this), readIndex).szi;
+
+        if (szi == 0) {
+            revert HyperCoreOrderFusePendingReductionNoPosition(data_.asset);
+        }
+        if ((szi > 0) == data_.isBuy) {
+            revert HyperCoreOrderFusePendingReductionWrongSide(data_.asset, szi, data_.isBuy);
+        }
     }
 
     /// @dev IL-8534 aggregate position cap. A no-op when no `PerpPositionCap` is granted for the asset (only the

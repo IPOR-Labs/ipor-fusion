@@ -13,8 +13,10 @@ import {IRewardsClaimManager, VestingData} from "../../../interfaces/IRewardsCla
 ///      is intentionally independent from PlasmaVault's ordinary storage layout.
 library HyperCorePendingLib {
     /// @dev `Order` is retained only for storage/event compatibility: since IL-8543 no fuse enqueues an Order record
-    ///      (orders and cancels settle TIMING-only through the `lastOrderL1Block` mini-gate), and `enqueue` is
-    ///      Transfer-only. A legacy record left in storage by a pre-IL-8543 build is treated like any timing record.
+    ///      (perp orders and cancels settle TIMING-only through the `lastOrderL1Block` mini-gate), and `enqueue` is
+    ///      Transfer-only. The spot order fuse (IL-9771) is the one order path that enqueues: it records a
+    ///      Transfer-class record with actionId 1 (`ACTION_LIMIT_ORDER`). A legacy record left in storage by a
+    ///      pre-IL-8543 build is treated like any timing record.
     enum ActionClass {
         None,
         Transfer,
@@ -27,7 +29,8 @@ library HyperCorePendingLib {
     uint64 internal constant MIN_TRANSFER_TIMEOUT_SECONDS = 60;
 
     /// @dev Lower bound for `Config{WindowTransferSeconds}`, enforced by every fuse that reads it (send, deposit,
-    ///      margin, builder fee): a smaller value reverts with the fuse's `<Fuse>InvalidWindow` error; unset = 2.
+    ///      margin, builder fee, account mode, HYPE bridge enter and exit): a smaller value reverts with the fuse's
+    ///      `<Fuse>InvalidWindow` error; unset = 2.
     ///      A window of 1 s could pass the time gate in the EVM block in which a Core debit is already visible while
     ///      its Core -> EVM credit is still queued for the next block (IL-8927, IL-9529).
     uint64 internal constant MIN_WINDOW_TRANSFER_SECONDS = 2;
@@ -38,7 +41,9 @@ library HyperCorePendingLib {
     uint8 internal constant EFFECT_CORE_SPOT = 1;
     /// @dev Settles only once the vault's EVM balance of `effectEvmAsset` reaches `expectedBalance` (plus, for a record
     ///      bound to the rewards manager by `bindRewardsEffect`, the manager's pushes since the send) and both rewards
-    ///      sums reach their thresholds (see `isEffectObserved`).
+    ///      sums reach their thresholds (see `isEffectObserved`). For the HYPE bridge, in both directions, the effect
+    ///      asset is the vault's HYPE bridge adapter (not `WHYPE`) and its `balanceOf(vault)` is the running sum of the
+    ///      amounts the adapter has delivered to the vault, so the record settles once the delivery is counted.
     uint8 internal constant EFFECT_EVM_BALANCE = 2;
 
     /// @dev keccak256(abi.encode(uint256(keccak256("io.ipor.hypercore.pending")) - 1)) & ~bytes32(uint256(0xff))
@@ -103,7 +108,8 @@ library HyperCorePendingLib {
     ///      `cachedValueWad` instead of the live HyperCore value.
     /// @param nonce Per-vault, strictly increasing action counter (starts at 1)
     /// @param actionClass `ActionClass` of the action: always 1 = Transfer (deposit, send, USD class transfer,
-    ///        builder fee approval); orders and cancels are not enqueued
+    ///        builder fee approval, account mode switch of IL-9862 (actionId 16), spot order of IL-9771, HYPE bridge
+    ///        enter and exit); perp orders and cancels are not enqueued
     /// @param settlementMode Always 0 (legacy field, kept for event-signature compatibility)
     /// @param pendingUntil Unix timestamp (seconds) of the earliest timing-based settlement
     ///        (`block.timestamp + window`); the action settles once this time has passed and the L1 block has
@@ -128,9 +134,12 @@ library HyperCorePendingLib {
         uint24 actionId,
         bytes32 payloadHash
     );
-    /// @notice Emitted by the PlasmaVault when a pending action record is cleared. It marks the on-chain end of
-    ///         every action. In practice it is emitted by `settleIfReady()`, which the pre-hooks call when a transfer
-    ///         is first observed settled; `clear()` also clears a settled record, but no contract calls it.
+    /// @notice Emitted by the PlasmaVault when a settled pending action record is latched and cleared. In practice it
+    ///         is emitted by `settleIfReady()`, called by the pending-action pre-hook (on `execute`) or by a fuse that
+    ///         settles first. `clear()` also clears a settled record, but no contract calls it. On a vault without that
+    ///         pre-hook, a settled record that is not yet latched can be overwritten by the next `enqueue` without this
+    ///         event; indexers should then treat a `HyperCoreActionEnqueued` with a higher nonce as the end of the
+    ///         previous action.
     /// @param nonce Nonce of the cleared action, as emitted in `HyperCoreActionEnqueued`
     event HyperCoreActionSettled(uint256 nonce);
 
@@ -149,10 +158,12 @@ library HyperCorePendingLib {
     /// @notice Whether the snapshotted settlement condition has been met.
     /// @dev A settled record is latched (cleared) by the pre-hooks via `settleIfReady()`, so this predicate is only
     ///      re-evaluated until the first hook run after settlement.
-    ///      - Intra-Core transfers (margin, self-send, builder fee): an operational assumption only (the time
+    ///      - Intra-Core transfers (margin, self-send, builder fee, account mode): an operational assumption only (the time
     ///        window has elapsed and a later L1 block has been observed). It is NOT proof that the Core action
-    ///        executed or was rejected. Orders and cancels create no record (IL-8527).
-    ///      - Cross-domain transfers (EVM -> Core deposit, Core -> EVM bridge, IL-8526): additionally requires
+    ///        executed or was rejected. Perp orders and cancels create no record (IL-8527). A spot order does create
+    ///        one (IL-9771, Transfer-class, actionId 1).
+    ///      - Cross-domain transfers (EVM -> Core deposit, Core -> EVM bridge, HYPE bridge in both directions,
+    ///        IL-8526): additionally requires
     ///        the balance effect to be observed (`isEffectObserved()`) or the transfer timeout to have passed.
     ///      The timeout is evaluated first, so once `timeoutAt` has passed the effect balance is not read at all.
     ///      The time and L1-block gates (including the 0x809 read) still apply before it: an unavailable 0x809 or an
@@ -175,11 +186,16 @@ library HyperCorePendingLib {
     /// @notice Whether the cross-domain effect of the pending Transfer has landed.
     /// @dev Only the two transfers whose value is "in the void" carry an effect: an EVM -> Core deposit
     ///      (`EFFECT_CORE_SPOT`: the Core spot balance must reach `expectedBalance`) and a Core -> EVM bridge
-    ///      (`EFFECT_EVM_BALANCE`: the vault's ERC20 balance must reach `expectedBalance`). Returns false for a
-    ///      record without an effect. Residual risk: once `timeoutAt` has passed (and the timing and L1-block gates
-    ///      hold) the gate opens without reading the effect, so neither a rejected transfer nor a reverting effect
-    ///      token can hold it shut beyond the timeout (it cannot freeze the vault); if Core merely lags beyond
-    ///      the timeout, NAV is read live without the in-transit amount and the GUARDIAN must pause the vault.
+    ///      (`EFFECT_EVM_BALANCE`: the vault's ERC20 balance must reach `expectedBalance`). For the HYPE bridge, in
+    ///      both directions, the effect asset (`effectEvmAsset`) is the vault's HYPE bridge adapter, and its
+    ///      `balanceOf(vault)` is the amount the adapter has delivered to the vault, not a balance of `WHYPE`.
+    ///      Returns false for a record without an effect. Residual risk: once `timeoutAt` has passed (and the timing
+    ///      and L1-block gates hold) the gate opens without reading the effect, so neither a rejected transfer nor a
+    ///      reverting effect token can hold it shut beyond the timeout (it cannot freeze the vault); if Core merely
+    ///      lags beyond the timeout, NAV is read live without the in-transit amount and the GUARDIAN must pause the
+    ///      vault. For the HYPE bridge the amount held by the adapter does not rely on this: the capital-flow
+    ///      pre-hooks keep deposits and withdrawals closed while the adapter reports a transfer in transit
+    ///      (`HyperCoreCapitalFlowGatesLib.requireNoBridgeTransferInTransit`), also after `timeoutAt`.
     ///      `EFFECT_EVM_BALANCE` first requires `balanceOf(vault) >= expectedBalance`. When the bridged token is the
     ///      vault's underlying and a rewards manager was set at send time, the record is bound to that manager
     ///      (`effectRewardsManager != address(0)`, IL-9529) and holds its `getVestingData()` at send. The
@@ -267,7 +283,8 @@ library HyperCorePendingLib {
     }
 
     /// @notice Records that a TIMING-mode order was sent in the current Core L1 block.
-    /// @dev TIMING orders create no pending record; this single persistent field is the whole mini-gate.
+    /// @dev TIMING perp orders create no pending record; this single persistent field is the whole mini-gate. The
+    ///      spot order fuse (IL-9771) also calls it and, in addition, enqueues a Transfer-class record.
     function recordTimingOrder() internal {
         get().lastOrderL1Block = HyperCoreLib.l1BlockNumber();
     }
@@ -291,7 +308,8 @@ library HyperCorePendingLib {
     }
 
     /// @notice Record one in-flight Transfer that settles by time only (no cross-domain effect).
-    /// @dev Transfer-only since IL-8543: orders and cancels are never enqueued.
+    /// @dev Transfer-only since IL-8543: perp orders and cancels are never enqueued. The spot order fuse (IL-9771) is
+    ///      the one order that calls it, with actionId 1 (`ACTION_LIMIT_ORDER`).
     function enqueue(
         uint256 cachedValueWad_,
         uint64 windowSeconds_,

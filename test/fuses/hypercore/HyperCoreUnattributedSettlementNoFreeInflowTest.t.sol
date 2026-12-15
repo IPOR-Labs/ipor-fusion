@@ -47,19 +47,28 @@ import {PrecompileLib} from "./simulation/src/PrecompileLib.sol";
 ///         the gate before Core credits the deposit. Its attack needs a FREE inflow: an outsider filling the vault's
 ///         resting Core spot order (a bid for the token, or an ask paid in USDC) while the deposit is in transit, then
 ///         depositing at a NAV that is short of the in-transit amount. On the offline Core simulator this suite shows:
-///         1. the vault can place no spot order at all: `HyperCoreOrderFuse` (the only order route) and
-///            `HyperCoreCancelFuse` revert `HyperCoreInvalidPerpAsset` for every spot asset id (10_000 + spot index),
-///            even when the id is granted as a PerpMarket; and a fill of a resting perp order moves perp margin and
+///         1. at the time of IL-9687 the vault could place no spot order at all: `HyperCoreOrderFuse` (then the only
+///            order route) and `HyperCoreCancelFuse` revert `HyperCoreInvalidPerpAsset` for every spot asset id
+///            (10_000 + spot index), even when the id is granted as a PerpMarket. Since IL-9771
+///            `HyperCoreSpotOrderFuse` places IOC spot orders only (no resting order an outsider can fill) and refuses
+///            while any pending record is open; its late-fill limitation is pinned by
+///            `HyperCoreSpotOrderLateFillPinTest`. A fill of a resting perp order moves perp margin and
 ///            position only, never the spot balance the predicate reads;
 ///         2. while the deposit is pending, every fuse action that could move value into Core spot (margin perp ->
-///            spot, send-asset perp -> spot, a perp order) reverts `HyperCoreActionPending`, through the execute
-///            pre-hook and through each fuse's own guard with that hook removed;
+///            spot, send-asset perp -> spot) reverts `HyperCoreActionPending`, through the execute pre-hook and
+///            through each fuse's own guard with that hook removed; so does every perp order that is not
+///            reduce-only (the hook refuses all perp orders on `execute`). Since IL-9778 the order fuse's own guard
+///            lets a reduce-only reduction of an open position through; a reduce-only order without a position or
+///            on the position's side reverts with the order fuse's own `HyperCoreOrderFusePendingReductionNoPosition`
+///            / `HyperCoreOrderFusePendingReductionWrongSide`, not `HyperCoreActionPending`. A reduction fills on
+///            perp margin only (`testReduceOnlyReductionWhileDepositPendingLeavesSpotBalanceAndRecordUntouched`);
 ///         3. the only remaining inflow is a Core donation; it settles the record only when it covers the whole
 ///            in-transit amount, the live NAV after settlement is then not below the NAV with the in-transit amount
 ///            counted, and a donor that deposits D into a vault worth V gains at most D*X/(V+D) < X on the landing
 ///            credit X, so it loses money (fuzzed over V, X and D).
-///         Everything passes on base 8692fbe5 too: this is a negative proof for a finding triaged "wrong", not a
-///         regression test. Core lagging beyond `TransferTimeoutSeconds` is the separate residual risk accepted in
+///         Everything except the IL-9778 reduce-only test passes on base 8692fbe5 too (on that base the order fuse
+///         refuses every order while a transfer is pending, so the reduction reverts there): this is a negative proof
+///         for a finding triaged "wrong", not a regression test. Core lagging beyond `TransferTimeoutSeconds` is the separate residual risk accepted in
 ///         IL-8526/IL-9197 (README) and is out of scope here.
 /// @dev Simulator modelling, on top of `HyperCoreEffectSettlementBase` (FusionFactory vault, both HyperCore pre-hooks):
 ///      - Core credit lag: the base fixture's `SimCoreDepositWallet` credits Core inside `depositFor`. Here USDC
@@ -214,6 +223,77 @@ contract HyperCoreUnattributedSettlementNoFreeInflowTest is HyperCoreEffectSettl
 
         _laggingWallet.land();
         assertFalse(_isPendingLive(), "only the credit itself (or the timeout) opens the gate");
+    }
+
+    /// @notice IL-9778 C-019: a reduce-only reduction of an open short is the one perp order the order fuse's own
+    ///         guard lets through while a deposit is in transit (the `execute` hook is removed here, so only the fuse's
+    ///         own check decides). It fills on Core with a profit after the closing fee that is at least the in-transit
+    ///         amount, and the profit lands on the perp balance: the spot USDC balance the effect predicate reads and
+    ///         the record are unchanged. Pins the simulator model of the `default` account mode (measured on mainnet
+    ///         2026-12-03); unified and portfolio mode (IL-9862) and HIP-3 or isolated margin (IL-9779) are not covered.
+    ///         The perp balance is read only at the entry mark and after a full close, because the simulator values an
+    ///         open position wrongly after a mark move.
+    function testReduceOnlyReductionWhileDepositPendingLeavesSpotBalanceAndRecordUntouched() public {
+        uint256 inTransit = 1_000e6;
+        // Perp margin, a mark price and a short of 100 HYPE at 40 USD, opened before any deposit is in transit.
+        _vault.execute(
+            _one(
+                address(_marginFuse),
+                abi.encodeWithSelector(
+                    HyperCoreMarginFuse.enter.selector,
+                    HyperCoreMarginFuseEnterData({usd6: 50_000e6, toPerp: true})
+                )
+            )
+        );
+        _settle(2);
+        _refreshAndTotalAssets();
+        CoreSimulatorLib.forcePerpLeverage(address(_vault), HYPE_PERP, 10);
+        CoreSimulatorLib.setMarkPx(HYPE_PERP, HYPE_MARK_PX);
+        CoreSimulatorLib.setOraclePx(HYPE_PERP, HYPE_MARK_PX);
+        uint64 szOpen = 100e8;
+        _vault.execute(_perpOrder(false, 35e8, szOpen, false));
+        CoreSimulatorLib.nextBlock();
+        assertEq(HyperCoreLib.position(address(_vault), HYPE_PERP).szi, -10_000, "setup: short 100 HYPE");
+        vm.roll(block.number + 1);
+
+        uint64 pendingUntil = _pendingDepositPastWindow(inTransit);
+        uint64 spotBefore = _spotTotal();
+        uint256 expectedBalance = _expectedBalance();
+        assertLt(uint256(spotBefore), expectedBalance, "the credit has not landed: spot is below the record");
+        int64 perpBefore = PrecompileLib.accountMarginSummary(0, address(_vault)).accountValue;
+
+        // The price falls: closing 100 HYPE realizes 100 * (40 - 28) = 1,200 USD gross, minus the closing fee.
+        uint64 closePx = 280_000;
+        // Simulator unit is 1e-6 of notional (FEE_DENOMINATOR = 1e6), so 2_000 = 0.2% = 20 bps.
+        uint16 makerFeeBps = 2_000;
+        uint256 lots = uint256(szOpen) / 1e6;
+        uint256 netProfit = lots * (uint256(HYPE_MARK_PX) - uint256(closePx)) -
+            (lots * uint256(closePx) * uint256(makerFeeBps)) / 1e6;
+        assertGe(netProfit, inTransit, "the realized profit after the closing fee covers the in-transit amount");
+        CoreSimulatorLib.setPerpMakerFee(makerFeeBps);
+        CoreSimulatorLib.setMarkPx(HYPE_PERP, closePx);
+        CoreSimulatorLib.setOraclePx(HYPE_PERP, closePx);
+
+        // Only the fuse's own check decides: the `execute` hook is removed. The reduction passes it and fills.
+        _setExecutePreHook(address(0));
+        _vault.execute(_perpOrder(true, 45e8, szOpen, true));
+        CoreSimulatorLib.nextBlock();
+
+        assertEq(HyperCoreLib.position(address(_vault), HYPE_PERP).szi, 0, "the reduction closed the short");
+        int64 perpAfter = PrecompileLib.accountMarginSummary(0, address(_vault)).accountValue;
+        assertEq(uint256(uint64(perpAfter - perpBefore)), netProfit, "the profit went to the perp balance");
+        assertEq(_spotTotal(), spotBefore, "the profit did not touch the Core spot USDC balance");
+        assertLt(uint256(_spotTotal()), _expectedBalance(), "spot is still below the record threshold");
+        assertEq(_expectedBalance(), expectedBalance, "the record threshold is unchanged");
+        assertTrue(_isPendingLive(), "the record still waits for the Core credit");
+
+        _mintAndApprove(_attacker, 1_000e6);
+        vm.prank(_attacker);
+        vm.expectRevert(abi.encodeWithSelector(HyperCorePendingLib.HyperCoreActionPending.selector, pendingUntil));
+        _vault.deposit(1_000e6, _attacker);
+
+        _laggingWallet.land();
+        assertFalse(_isPendingLive(), "only the credit itself settles the record");
     }
 
     // ------------------------------------------------------------------
@@ -457,6 +537,30 @@ contract HyperCoreUnattributedSettlementNoFreeInflowTest is HyperCoreEffectSettl
                         sz: 1e8,
                         reduceOnly: false,
                         tif: tif_,
+                        cloid: CLOID_2
+                    })
+                )
+            );
+    }
+
+    function _perpOrder(
+        bool isBuy_,
+        uint64 limitPx_,
+        uint64 sz_,
+        bool reduceOnly_
+    ) internal view returns (FuseAction[] memory) {
+        return
+            _one(
+                address(_orderFuse),
+                abi.encodeWithSelector(
+                    HyperCoreOrderFuse.enter.selector,
+                    HyperCoreOrderFuseEnterData({
+                        asset: HYPE_PERP,
+                        isBuy: isBuy_,
+                        limitPx: limitPx_,
+                        sz: sz_,
+                        reduceOnly: reduceOnly_,
+                        tif: HyperCoreLib.TIF_IOC,
                         cloid: CLOID_2
                     })
                 )

@@ -10,13 +10,15 @@ import {Errors} from "../../libraries/errors/Errors.sol";
 import {IHyperlendPoolDataProvider} from "./ext/IHyperlendPoolDataProvider.sol";
 import {IHyperlendPool} from "./ext/IHyperlendPool.sol";
 import {IHyperlendPoolAddressesProvider} from "./ext/IHyperlendPoolAddressesProvider.sol";
+import {IHyperCorePendingSafeFuse} from "../../interfaces/IHyperCorePendingSafeFuse.sol";
 
 /// @notice Structure for entering (repay with aTokens) to the Hyperlend protocol
 struct HyperlendRepayWithATokensFuseEnterData {
     /// @notice asset address whose variable debt will be repaid with the caller's aTokens
     address asset;
     /// @notice requested repay amount. The fuse caps it to the caller's current aToken balance
-    /// (pass type(uint256).max to let Hyperlend repay the full debt and clear aToken dust).
+    /// (type(uint256).max is forwarded to Hyperlend unchanged, so the pool decides the result; the outcome with a zero
+    /// aToken balance or a zero debt is pinned by a fork test).
     uint256 amount;
     /// @notice minimum amount that MUST actually be repaid, otherwise the call reverts.
     /// Protects strategies from prior swap slippage leaving too few aTokens on the vault.
@@ -28,7 +30,7 @@ struct HyperlendRepayWithATokensFuseEnterData {
 /// @dev Substrates in this fuse are the assets that are used in the Hyperlend protocol for a given MARKET_ID
 /// @dev The operation is terminal; this fuse exposes only `enter()`. Repaying debt has no symmetric inverse — to open a new borrow afterwards, strategies must explicitly call `HyperlendBorrowFuse.enter()`
 /// @author IPOR Labs
-contract HyperlendRepayWithATokensFuse is IFuseCommon {
+contract HyperlendRepayWithATokensFuse is IFuseCommon, IHyperCorePendingSafeFuse {
     /// @notice interest rate mode = 2 in Hyperlend means variable interest rate.
     uint256 public constant INTEREST_RATE_MODE = 2;
 
@@ -80,10 +82,20 @@ contract HyperlendRepayWithATokensFuse is IFuseCommon {
         HYPERLEND_POOL_ADDRESSES_PROVIDER = poolAddressesProvider_;
     }
 
+    /// @inheritdoc IHyperCorePendingSafeFuse
+    /// @dev Answers `true` only for `enter`, the single entry function of this fuse. It repays debt by burning the
+    ///      aTokens of the vault, so it lowers debt and collateral together without pulling any underlying into or out
+    ///      of the vault and cannot open or increase exposure, which also makes it safe in a Core->EVM bridge window.
+    ///      Every other selector answers `false`: the fuse exposes no other entry function.
+    function isHyperCorePendingSafe(bytes4 selector_) external pure override returns (bool) {
+        return selector_ == this.enter.selector;
+    }
+
     /// @notice Repays variable debt on Hyperlend by burning the caller's aTokens
     /// @dev The effective repay amount is `min(data_.amount, aTokenBalance)`; `type(uint256).max`
-    /// is forwarded to Hyperlend unchanged so that Hyperlend itself repays the full outstanding debt and
-    /// cleans any residual aToken dust.
+    /// is forwarded to Hyperlend unchanged, so the pool decides what is repaid (the full outstanding debt, limited by
+    /// the aToken balance). What the pool does with `max` when the aToken balance or the debt is zero is not decided
+    /// here; a fork test pins the observed result.
     /// @dev `data_.minAmount` is a slippage guard against prior swaps leaving too few aTokens on
     /// the vault: if Hyperlend reports a repaid amount strictly below `minAmount`, the call reverts.
     /// @dev A zero `data_.amount` is a silent no-op (no substrate check, no event) only when `data_.minAmount` is also zero;
@@ -113,7 +125,7 @@ contract HyperlendRepayWithATokensFuse is IFuseCommon {
 
         uint256 aTokenBalance = ERC20(aTokenAddress).balanceOf(address(this));
 
-        /// @dev for type(uint256).max forward unchanged so Hyperlend clears dust; otherwise cap to balance
+        /// @dev for type(uint256).max forward unchanged and let the pool decide; otherwise cap to balance
         uint256 finalAmount = data_.amount == type(uint256).max
             ? type(uint256).max
             : IporMath.min(data_.amount, aTokenBalance);

@@ -458,8 +458,20 @@ contract HyperCoreMultiMarketOrderFuseTest is HyperCoreMultiMarketTestBase {
 
         for (uint256 i; i < assets.length; ++i) {
             _assertRejected(pending, assets[i], true, PX_100, ONE, false, uint128(i + 1));
-            // De-risking is locked as well while a transfer is in flight.
-            _assertRejected(pending, assets[i], false, PX_100, ONE, true, uint128(i + 11));
+            // De-risking is allowed in the window only against a position (IL-9778): with none held, the
+            // reduce-only order is refused with the new error instead of `HyperCoreActionPending`.
+            _assertRejected(
+                abi.encodeWithSelector(
+                    HyperCoreMultiMarketOrderFuse.HyperCoreMultiMarketOrderFusePendingReductionNoPosition.selector,
+                    assets[i]
+                ),
+                assets[i],
+                false,
+                PX_100,
+                ONE,
+                true,
+                uint128(i + 11)
+            );
         }
 
         vm.store(address(vault), PENDING_SLOT, bytes32(0));

@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: UNLICENSED
+pragma solidity 0.8.30;
+
+/// @notice Read-only mainnet HyperEVM precompile responses for spot trading, captured 2026-12-07 at
+/// HyperEVM block 53258616 (archive node, `eth_call`).
+/// @dev Raw return bytes, not outputs synthesized with abi.encode. Commands (RPC URL omitted), with
+/// `<word>` = the argument left-padded to 32 bytes:
+///      `cast rpc eth_call '{"to":"0x...080B","data":"0x<word 107>"}' 0x32CA978 --rpc-url $HYPEREVM_PROVIDER_URL`
+///      `cast rpc eth_call '{"to":"0x...080C","data":"0x<word 150>"}' 0x32CA978 --rpc-url $HYPEREVM_PROVIDER_URL`
+///      `cast rpc eth_call '{"to":"0x...080B","data":"0x<word 207>"}' 0x32CA978 --rpc-url $HYPEREVM_PROVIDER_URL`
+/// Decoded: spotInfo(107) = (name "107\0" (4 bytes, last byte 0x00), tokens [150, 0]);
+/// spotInfo(207) = (name "207\0", tokens [150, 268]), so a HYPE pair quoted in token 268, not USDC;
+/// spotInfo(232) is the other candidate (tokens [150, 360]) and is not recorded here.
+/// tokenInfo(150) = (name "HYPE", spots [107, 207, 232, 255], deployerTradingFeeShare 0, deployer 0,
+/// evmContract 0x0, szDecimals 2, weiDecimals 8, evmExtraWeiDecimals 0 as returned by the node).
+/// A pair index that does not exist, `spotInfo(99999999)`, makes the node answer with the JSON-RPC
+/// error `-32003: EVM error: PrecompileError` (a revert, not an empty answer); the mock reverts the same way.
+library HyperCoreSpotRawFixtures {
+    /// @dev Block number of the capture.
+    uint256 internal constant CAPTURE_BLOCK = 53258616;
+
+    /// @dev `spotInfo(107)`: tokens [150, 0].
+    function spotInfoMainnetPair107() internal pure returns (bytes memory) {
+        return
+            hex"0000000000000000000000000000000000000000000000000000000000000020"
+            hex"0000000000000000000000000000000000000000000000000000000000000060"
+            hex"0000000000000000000000000000000000000000000000000000000000000096"
+            hex"0000000000000000000000000000000000000000000000000000000000000000"
+            hex"0000000000000000000000000000000000000000000000000000000000000004"
+            hex"3130370000000000000000000000000000000000000000000000000000000000";
+    }
+
+    /// @dev `spotInfo(207)`: tokens [150, 268] (HYPE quoted in a token other than USDC).
+    function spotInfoMainnetPair207() internal pure returns (bytes memory) {
+        return
+            hex"0000000000000000000000000000000000000000000000000000000000000020"
+            hex"0000000000000000000000000000000000000000000000000000000000000060"
+            hex"0000000000000000000000000000000000000000000000000000000000000096"
+            hex"000000000000000000000000000000000000000000000000000000000000010c"
+            hex"0000000000000000000000000000000000000000000000000000000000000004"
+            hex"3230370000000000000000000000000000000000000000000000000000000000";
+    }
+
+    /// @dev `tokenInfo(150)`.
+    function tokenInfoMainnetHype() internal pure returns (bytes memory) {
+        return
+            hex"0000000000000000000000000000000000000000000000000000000000000020"
+            hex"0000000000000000000000000000000000000000000000000000000000000100"
+            hex"0000000000000000000000000000000000000000000000000000000000000140"
+            hex"0000000000000000000000000000000000000000000000000000000000000000"
+            hex"0000000000000000000000000000000000000000000000000000000000000000"
+            hex"0000000000000000000000000000000000000000000000000000000000000000"
+            hex"0000000000000000000000000000000000000000000000000000000000000002"
+            hex"0000000000000000000000000000000000000000000000000000000000000008"
+            hex"0000000000000000000000000000000000000000000000000000000000000000"
+            hex"0000000000000000000000000000000000000000000000000000000000000004"
+            hex"4859504500000000000000000000000000000000000000000000000000000000"
+            hex"0000000000000000000000000000000000000000000000000000000000000004"
+            hex"000000000000000000000000000000000000000000000000000000000000006b"
+            hex"00000000000000000000000000000000000000000000000000000000000000cf"
+            hex"00000000000000000000000000000000000000000000000000000000000000e8"
+            hex"00000000000000000000000000000000000000000000000000000000000000ff";
+    }
+}

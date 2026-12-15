@@ -75,6 +75,12 @@ contract CoreView is CoreState {
         return _spotPrice[spotMarketId];
     }
 
+    /// @notice Account abstraction mode as set by action 16 (local addition, a test view, not a precompile).
+    /// 0 = default (never set), 1 = disabled, 2 = unifiedAccount, 3 = portfolioMargin.
+    function readAccountMode(address account) public view returns (uint8) {
+        return _accountMode[account];
+    }
+
     function readSpotBalance(address account, uint64 token) public returns (PrecompileLib.SpotBalance memory) {
         if (_initializedSpotBalance[account][token] == false && useRealL1Read) {
             return RealL1Read.spotBalance(account, token);

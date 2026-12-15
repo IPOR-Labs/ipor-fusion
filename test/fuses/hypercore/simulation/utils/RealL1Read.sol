@@ -3,9 +3,9 @@ pragma solidity ^0.8.0;
 
 import {Vm} from "forge-std/Vm.sol";
 import {PrecompileLib} from "../src/PrecompileLib.sol";
-import {HyperCore} from "../HyperCore.sol";
+import {IHyperCoreSimulatorFlags} from "./IHyperCoreSimulatorFlags.sol";
 
-HyperCore constant hyperCore = HyperCore(payable(0x9999999999999999999999999999999999999999));
+IHyperCoreSimulatorFlags constant hyperCore = IHyperCoreSimulatorFlags(0x9999999999999999999999999999999999999999);
 
 // Makes RPC calls to get real precompile data (independent of the test environment)
 // During offline mode, this will call the local precompile to return local data

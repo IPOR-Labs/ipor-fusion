@@ -26,7 +26,8 @@ import {
     ReserveVaultSupplyFuseExitData
 } from "../../../contracts/fuses/reserve_vault/ReserveVaultSupplyFuse.sol";
 import {ReserveVaultBalanceFuse} from "../../../contracts/fuses/reserve_vault/ReserveVaultBalanceFuse.sol";
-import {ReserveVaultBoostBalanceFuse} from "../../../contracts/fuses/reserve_vault/ReserveVaultBoostBalanceFuse.sol";
+import {IReserveVaultSettlementPreHook} from "../../../contracts/fuses/reserve_vault/ext/IReserveVaultSettlementPreHook.sol";
+import {ReserveVaultSettlementPreHook} from "../../../contracts/handlers/pre_hooks/pre_hooks/ReserveVaultSettlementPreHook.sol";
 import {
     IporFusionAccessManagerInitializerLibV1,
     InitializationData,
@@ -42,16 +43,18 @@ import {MutableValuePriceFeed} from "../../managers/MutableValuePriceFeed.sol";
 
 /// @dev Reusable harness of the reserve vault fuse family. No fork, no mocks of vaults: three real PlasmaVault clones.
 ///      - C is the reserve vault (market 61: `ReserveVaultSupplyFuse` + `ReserveVaultBalanceFuse`, substrates A and B).
-///      - A and B are member vaults (market 62: one `ReserveVaultBoostBalanceFuse` instance, substrate C; and the
-///        standard ERC4626 market `ERC4626_0001` with substrate C, so a member vault can deposit into C).
+///      - A and B are member vaults. Market 62 (settlement market) has only the substrate C and no balance fuse; the
+///        standard ERC4626 market `ERC4626_0001` has substrate C, so a member vault can deposit into C. One
+///        `ReserveVaultSettlementPreHook` without an inner hook is wired on the six share-priced selectors of A and B.
 ///      Each vault has its own `IporFusionAccessManager` (one-day redemption delay), `WithdrawManager`, `FeeManager`
 ///      (zero fees), `PriceOracleMiddleware` and a `MutableValuePriceFeed` for USDC (1 USD, 18 decimals).
-///      A and B are non-public (whitelist: users and C); C is non-public (whitelist: A, B and one investor, so that C
-///      has real shares and its own exchange rate can be observed). C has `UPDATE_MARKETS_BALANCES_ROLE` on A and B and
-///      is exempt from their redemption delay; no vault has a withdraw request flow.
-///      Subclasses change the setup with the virtual knobs `_configureFeesA` and `_cExemptFromRedemptionDelay`, and add a
-///      pre-hook, a market, a fuse or a fee with `_setPreHook`, `_addMarket`, `_addFuse` and `_setPerformanceFee`
-///      without editing this file.
+///      A and B are non-public (whitelist: users, the settlement trigger account and C); C is non-public (whitelist: A,
+///      B and one investor, so that C has real shares and its own exchange rate can be observed). C is exempt from the
+///      redemption delay of A and B and has no `UPDATE_MARKETS_BALANCES_ROLE` there; no vault has a withdraw request
+///      flow.
+///      Subclasses change the setup with the virtual knobs `_configureFeesA`, `_cExemptFromRedemptionDelay` and
+///      `_wireHooksInSetUp`, and add a pre-hook, a market, a fuse or a fee with `_setPreHook`, `_addMarket`,
+///      `_addFuse` and `_setPerformanceFee` without editing this file.
 abstract contract ReserveVaultTestBase is Test {
     using IporFusionAccessManagerHelper for IporFusionAccessManager;
 
@@ -65,7 +68,8 @@ abstract contract ReserveVaultTestBase is Test {
     uint256 internal constant GAIN = 111_111_111;
 
     uint256 internal constant RESERVE_MARKET = IporFusionMarkets.RESERVE_VAULT;
-    uint256 internal constant BOOST_MARKET = IporFusionMarkets.RESERVE_VAULT_BOOST;
+    /// @dev Market whose substrates list the reserve vaults of a member vault (historical constant name)
+    uint256 internal constant SETTLEMENT_MARKET = IporFusionMarkets.RESERVE_VAULT_BOOST;
     uint256 internal constant ERC4626_MARKET = IporFusionMarkets.ERC4626_0001;
 
     address internal constant ATOMIST = TestAddresses.ATOMIST;
@@ -75,6 +79,8 @@ abstract contract ReserveVaultTestBase is Test {
     address internal constant USER = TestAddresses.USER;
     address internal constant USER_2 = address(0x05E2);
     address internal constant C_INVESTOR = address(0xC1);
+    /// @dev Whitelisted on A and B; deposits with it trigger a settlement without touching the accounts under test
+    address internal constant TRIGGERER = address(0x7E1);
     address internal constant OUTSIDER = address(0x0B51DE);
     address internal constant SINK = address(0x5111C);
     address internal constant FEE_RECIPIENT = TestAddresses.FEE_RECIPIENT_ADDRESS;
@@ -100,15 +106,20 @@ abstract contract ReserveVaultTestBase is Test {
 
     ReserveVaultSupplyFuse internal supplyFuse;
     ReserveVaultBalanceFuse internal balanceFuse;
-    ReserveVaultBoostBalanceFuse internal boostFuse;
     Erc4626SupplyFuse internal erc4626SupplyFuse;
     Erc4626BalanceFuse internal erc4626BalanceFuse;
+
+    /// @dev Implementation of the PlasmaVault clones
+    address internal plasmaVaultImpl;
+
+    /// @dev Settlement pre-hook without an inner hook, wired on A and B in `setUp` (see `_wireHooksInSetUp`)
+    address internal settlementHook;
 
     function setUp() public virtual {
         vm.warp(1_750_000_000);
         usdc = new MockERC20("USD Coin", "USDC", 6);
 
-        address plasmaVaultImpl = vm.deployCode("PlasmaVault.sol:PlasmaVault");
+        plasmaVaultImpl = vm.deployCode("PlasmaVault.sol:PlasmaVault");
         vaultA = PlasmaVaultCloneLib.clone(plasmaVaultImpl);
         vaultB = PlasmaVaultCloneLib.clone(plasmaVaultImpl);
         vaultC = PlasmaVaultCloneLib.clone(plasmaVaultImpl);
@@ -116,28 +127,45 @@ abstract contract ReserveVaultTestBase is Test {
         vm.label(address(vaultB), "vaultB");
         vm.label(address(vaultC), "vaultC");
 
-        address[] memory whitelistAB = new address[](3);
+        address[] memory whitelistAB = new address[](4);
         whitelistAB[0] = USER;
         whitelistAB[1] = USER_2;
         whitelistAB[2] = address(vaultC);
+        whitelistAB[3] = TRIGGERER;
         address[] memory whitelistC = new address[](3);
         whitelistC[0] = address(vaultA);
         whitelistC[1] = address(vaultB);
         whitelistC[2] = C_INVESTOR;
 
-        address[] memory updatersAB = new address[](2);
+        address[] memory updatersAB = new address[](1);
         updatersAB[0] = ATOMIST;
-        updatersAB[1] = address(vaultC);
         address[] memory updatersC = new address[](1);
         updatersC[0] = ATOMIST;
 
-        (accessManagerA, withdrawManagerA, feedA) = _deployVault(vaultA, "Member A", whitelistAB, updatersAB);
-        (accessManagerB, withdrawManagerB, feedB) = _deployVault(vaultB, "Member B", whitelistAB, updatersAB);
-        (accessManagerC, withdrawManagerC, feedC) = _deployVault(vaultC, "Reserve C", whitelistC, updatersC);
+        (accessManagerA, withdrawManagerA, feedA) = _deployVault(
+            vaultA,
+            "Member A",
+            whitelistAB,
+            updatersAB,
+            address(usdc)
+        );
+        (accessManagerB, withdrawManagerB, feedB) = _deployVault(
+            vaultB,
+            "Member B",
+            whitelistAB,
+            updatersAB,
+            address(usdc)
+        );
+        (accessManagerC, withdrawManagerC, feedC) = _deployVault(
+            vaultC,
+            "Reserve C",
+            whitelistC,
+            updatersC,
+            address(usdc)
+        );
 
-        supplyFuse = new ReserveVaultSupplyFuse(RESERVE_MARKET, BOOST_MARKET);
+        supplyFuse = new ReserveVaultSupplyFuse(RESERVE_MARKET);
         balanceFuse = new ReserveVaultBalanceFuse(RESERVE_MARKET);
-        boostFuse = new ReserveVaultBoostBalanceFuse(BOOST_MARKET);
         erc4626SupplyFuse = new Erc4626SupplyFuse(ERC4626_MARKET);
         erc4626BalanceFuse = new Erc4626BalanceFuse(ERC4626_MARKET);
 
@@ -148,13 +176,14 @@ abstract contract ReserveVaultTestBase is Test {
         _addFuse(vaultC, address(supplyFuse));
         _addMarket(vaultC, RESERVE_MARKET, address(balanceFuse), _toSubstrates(membersAB));
 
-        // A and B: market 62 (boost, substrate C) and the standard ERC4626 market (substrate C)
+        // A and B: market 62 (settlement market, substrate C, no balance fuse) and the standard ERC4626 market
+        // (substrate C)
         address[] memory reserveC = new address[](1);
         reserveC[0] = address(vaultC);
         _addFuse(vaultA, address(erc4626SupplyFuse));
         _addFuse(vaultB, address(erc4626SupplyFuse));
-        _addMarket(vaultA, BOOST_MARKET, address(boostFuse), _toSubstrates(reserveC));
-        _addMarket(vaultB, BOOST_MARKET, address(boostFuse), _toSubstrates(reserveC));
+        _grantReserveVaults(vaultA, reserveC);
+        _grantReserveVaults(vaultB, reserveC);
         _addMarket(vaultA, ERC4626_MARKET, address(erc4626BalanceFuse), _toSubstrates(reserveC));
         _addMarket(vaultB, ERC4626_MARKET, address(erc4626BalanceFuse), _toSubstrates(reserveC));
 
@@ -166,6 +195,12 @@ abstract contract ReserveVaultTestBase is Test {
             PlasmaVaultGovernance(address(vaultA)).setRedemptionDelayExemption(exempt, true);
             PlasmaVaultGovernance(address(vaultB)).setRedemptionDelayExemption(exempt, true);
             vm.stopPrank();
+        }
+
+        settlementHook = _newSettlementHook(address(0));
+        if (_wireHooksInSetUp()) {
+            _wireSettlementHook(vaultA, settlementHook);
+            _wireSettlementHook(vaultB, settlementHook);
         }
 
         _configureFeesA();
@@ -180,6 +215,12 @@ abstract contract ReserveVaultTestBase is Test {
 
     /// @dev Whether C is exempt from the redemption delay of A and B (default true)
     function _cExemptFromRedemptionDelay() internal pure virtual returns (bool) {
+        return true;
+    }
+
+    /// @dev Whether `setUp` wires the settlement hook on A and B (default true). Return false to start from members
+    ///      without hooks and wire them later with `_wireSettlementHook`; `ReserveVaultSupplyFuse.enter` refuses them.
+    function _wireHooksInSetUp() internal pure virtual returns (bool) {
         return true;
     }
 
@@ -221,8 +262,13 @@ abstract contract ReserveVaultTestBase is Test {
 
     /// @dev `ReserveVaultSupplyFuse.enter` through `C.execute`
     function _reserveEnter(PlasmaVault member_, uint256 amount_) internal {
+        _reserveEnter(vaultC, member_, amount_);
+    }
+
+    /// @dev `ReserveVaultSupplyFuse.enter` through `reserve_.execute`; `reserve_` must have the fuse added
+    function _reserveEnter(PlasmaVault reserve_, PlasmaVault member_, uint256 amount_) internal {
         _execute(
-            vaultC,
+            reserve_,
             address(supplyFuse),
             abi.encodeCall(ReserveVaultSupplyFuse.enter, (ReserveVaultSupplyFuseEnterData(address(member_), amount_)))
         );
@@ -230,11 +276,23 @@ abstract contract ReserveVaultTestBase is Test {
 
     /// @dev `ReserveVaultSupplyFuse.exit` through `C.execute`
     function _reserveExit(PlasmaVault member_, uint256 amount_) internal {
+        _reserveExit(vaultC, member_, amount_);
+    }
+
+    /// @dev `ReserveVaultSupplyFuse.exit` through `reserve_.execute`; `reserve_` must have the fuse added
+    function _reserveExit(PlasmaVault reserve_, PlasmaVault member_, uint256 amount_) internal {
         _execute(
-            vaultC,
+            reserve_,
             address(supplyFuse),
             abi.encodeCall(ReserveVaultSupplyFuse.exit, (ReserveVaultSupplyFuseExitData(address(member_), amount_)))
         );
+    }
+
+    /// @dev TRIGGERER deposits `amount_` of USDC into `member_`, which runs the settlement hook of `member_`. The deposit
+    ///      changes the total assets and the shares of the other holders, so it is not a test of idempotence; the amount
+    ///      is a parameter because at a high share price a deposit of 1 unit mints no share.
+    function _triggerSettlement(PlasmaVault member_, uint256 amount_) internal returns (uint256 shares) {
+        shares = _deposit(member_, TRIGGERER, amount_);
     }
 
     /// @dev A member vault deposits `amount_` into C with the standard `Erc4626SupplyFuse` (market `ERC4626_0001`)
@@ -270,27 +328,44 @@ abstract contract ReserveVaultTestBase is Test {
 
     /// @dev Principal that C recorded for `member_`, read through `C.read`
     function _principal(PlasmaVault member_) internal view returns (uint256) {
+        return _principal(vaultC, member_);
+    }
+
+    /// @dev Principal that `reserve_` recorded for `member_`, read through `reserve_.read`
+    function _principal(PlasmaVault reserve_, PlasmaVault member_) internal view returns (uint256) {
         return
             abi.decode(
-                UniversalReader(address(vaultC))
+                UniversalReader(address(reserve_))
                     .read(address(supplyFuse), abi.encodeCall(ReserveVaultSupplyFuse.getPrincipal, (address(member_))))
                     .data,
                 (uint256)
             );
     }
 
-    /// @dev Transient boost that C holds for `member_`, read through `C.read`
-    function _boost(PlasmaVault member_) internal view returns (uint256) {
+    /// @dev Preview of the settlement of `member_` on its cached market balances, read through `member_.read` from the
+    ///      hook wired on `deposit` (so any wired wrapper is used, not only `settlementHook`)
+    function _previewSettlement(
+        PlasmaVault member_
+    ) internal view returns (IReserveVaultSettlementPreHook.SettlementPreview memory) {
+        address hook = PlasmaVaultGovernance(address(member_)).getPreHookImplementation(PlasmaVault.deposit.selector);
         return
             abi.decode(
-                UniversalReader(address(vaultC))
-                    .read(
-                        address(boostFuse),
-                        abi.encodeCall(ReserveVaultBoostBalanceFuse.readBoost, (address(member_)))
-                    )
+                UniversalReader(address(member_))
+                    .read(hook, abi.encodeCall(IReserveVaultSettlementPreHook.previewSettlement, ()))
                     .data,
-                (uint256)
+                (IReserveVaultSettlementPreHook.SettlementPreview)
             );
+    }
+
+    /// @dev The six share-priced selectors the settlement hook is wired on
+    function _flowSelectors() internal pure returns (bytes4[] memory selectors) {
+        selectors = new bytes4[](6);
+        selectors[0] = PlasmaVault.deposit.selector;
+        selectors[1] = PlasmaVault.depositWithPermit.selector;
+        selectors[2] = PlasmaVault.mint.selector;
+        selectors[3] = PlasmaVault.withdraw.selector;
+        selectors[4] = PlasmaVault.redeem.selector;
+        selectors[5] = PlasmaVault.redeemFromRequest.selector;
     }
 
     /// @dev Value of 1e8 shares in assets (shares have 8 decimals, USDC 6)
@@ -310,6 +385,39 @@ abstract contract ReserveVaultTestBase is Test {
         implementations[0] = hook_;
         bytes32[][] memory substrates = new bytes32[][](1);
         substrates[0] = new bytes32[](0);
+        vm.prank(ATOMIST);
+        PlasmaVaultGovernance(address(vault_)).setPreHookImplementations(selectors, implementations, substrates);
+    }
+
+    /// @dev Deploys a settlement hook for the settlement market with the given inner hook (zero for none)
+    function _newSettlementHook(address inner_) internal returns (address) {
+        return address(new ReserveVaultSettlementPreHook(SETTLEMENT_MARKET, inner_));
+    }
+
+    /// @dev Sets `hook_` on the six share-priced selectors of `vault_` in one call (ATOMIST), with no hook substrates
+    function _wireSettlementHook(PlasmaVault vault_, address hook_) internal {
+        _setFlowHooks(vault_, hook_);
+    }
+
+    /// @dev Removes the hooks from the six share-priced selectors of `vault_` (sets them to the zero address)
+    function _unwireFlowHooks(PlasmaVault vault_) internal {
+        _setFlowHooks(vault_, address(0));
+    }
+
+    /// @dev Grants `reserveVaults_` as substrates of the settlement market of `member_` (FUSE_MANAGER), no balance fuse
+    function _grantReserveVaults(PlasmaVault member_, address[] memory reserveVaults_) internal {
+        vm.prank(FUSE_MANAGER);
+        PlasmaVaultGovernance(address(member_)).grantMarketSubstrates(SETTLEMENT_MARKET, _toSubstrates(reserveVaults_));
+    }
+
+    function _setFlowHooks(PlasmaVault vault_, address hook_) private {
+        bytes4[] memory selectors = _flowSelectors();
+        address[] memory implementations = new address[](selectors.length);
+        bytes32[][] memory substrates = new bytes32[][](selectors.length);
+        for (uint256 i; i < selectors.length; ++i) {
+            implementations[i] = hook_;
+            substrates[i] = new bytes32[](0);
+        }
         vm.prank(ATOMIST);
         PlasmaVaultGovernance(address(vault_)).setPreHookImplementations(selectors, implementations, substrates);
     }
@@ -361,14 +469,17 @@ abstract contract ReserveVaultTestBase is Test {
     // ---------------------------------------------------------------------------------------------------------------
 
     /// @dev Initializes a cloned PlasmaVault with its own access manager (one-day delay), WithdrawManager, FeeManager
-    ///      (zero fees) and price oracle; the vault is non-public with the given whitelist and market balance updaters
+    ///      (zero fees) and price oracle (the underlying `asset_` priced at 1 USD); the vault is non-public with the given
+    ///      whitelist and market balance updaters. A vault with an `asset_` other than USDC is a member vault of C only
+    ///      after `_wireSettlementHook`, `_grantReserveVaults` and C's oracle price for `asset_` are set by the caller.
     function _deployVault(
         PlasmaVault vault_,
         string memory name_,
         address[] memory whitelist_,
-        address[] memory updatersOfMarkets_
+        address[] memory updatersOfMarkets_,
+        address asset_
     )
-        private
+        internal
         returns (IporFusionAccessManager accessManager, WithdrawManager withdrawManager, MutableValuePriceFeed feed)
     {
         accessManager = new IporFusionAccessManager(ATOMIST, DELAY);
@@ -384,7 +495,7 @@ abstract contract ReserveVaultTestBase is Test {
         );
         feed = new MutableValuePriceFeed(1e18);
         address[] memory assets = new address[](1);
-        assets[0] = address(usdc);
+        assets[0] = asset_;
         address[] memory sources = new address[](1);
         sources[0] = address(feed);
         vm.prank(ATOMIST);
@@ -398,7 +509,7 @@ abstract contract ReserveVaultTestBase is Test {
             PlasmaVaultInitData({
                 assetName: name_,
                 assetSymbol: "vRV",
-                underlyingToken: address(usdc),
+                underlyingToken: asset_,
                 priceOracleMiddleware: address(oracle),
                 feeConfig: FeeConfig({
                     iporDaoManagementFee: 0,
