@@ -6,6 +6,10 @@ on:
         branches:
             - "**"
 
+# PR code runs under pull_request_target, so this workflow only restores caches;
+# caches are written only by trusted push runs (cd.yml saves on main and develop).
+cache-mode: read
+
 jobs:
     authorize:
         environment: ${{ github.event_name == 'pull_request_target' &&
@@ -36,6 +40,7 @@ jobs:
             SEPOLIA_PROVIDER_URL: ${{ secrets.SEPOLIA_PROVIDER_URL }}
             HOODI_PROVIDER_URL: ${{ secrets.HOODI_PROVIDER_URL }}
             HYPEREVM_PROVIDER_URL: ${{ secrets.HYPEREVM_PROVIDER_URL }}
+            BSC_PROVIDER_URL: ${{ secrets.BSC_PROVIDER_URL }}
         with:
             sizes-enabled: false
             sizes-options: "--skip test --skip script"
