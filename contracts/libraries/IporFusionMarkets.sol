@@ -581,7 +581,9 @@ library IporFusionMarkets {
     /// @dev Lotus market (third-party range 400_001-400_999) - supply, collateral and borrow positions in the tranches
     ///      of Lotus, a tranched lending protocol
     /// @dev Substrate type: (Lotus market Id, tranche index, roles) grant, encoded as two bytes32 words
-    /// @dev Substrate values: [lotusId, roles << 248 | trancheIndex]; roles bitmap SUPPLY = 1, COLLATERAL = 2, BORROW = 4
+    /// @dev Substrate values: [lotusId ^ keccak256(tranche), tranche | idBits], where
+    ///      tranche = roles << 248 | trancheIndex and idBits are bits 64-247 of keccak256(lotusId),
+    ///      so no word repeats across tranches or markets; roles bitmap SUPPLY = 1, COLLATERAL = 2, BORROW = 4
     uint256 public constant LOTUS = 400_107;
 
     /// @dev Lotus ERC4626 wrap market - wraps and unwraps a Lotus carry vault's loan token, itself an ERC4626 vault.
