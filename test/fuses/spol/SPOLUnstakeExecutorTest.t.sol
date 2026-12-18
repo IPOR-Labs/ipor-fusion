@@ -6,28 +6,7 @@ import {IERC20} from "@openzeppelin/contracts/interfaces/IERC20.sol";
 
 import {SPOLUnstakeExecutor} from "../../../contracts/fuses/chains/ethereum/spol/SPOLUnstakeExecutor.sol";
 import {ISPOLController, FullNonceDetails} from "../../../contracts/fuses/chains/ethereum/spol/ext/ISPOLController.sol";
-
-/// @dev Stub controller for the positive claim path — vm.mockCall cannot move tokens
-contract StubSPOLController {
-    address public immutable POL_TOKEN;
-    uint256 public payout;
-
-    constructor(address polToken_) {
-        POL_TOKEN = polToken_;
-    }
-
-    function setPayout(uint256 payout_) external {
-        payout = payout_;
-    }
-
-    function polToken() external view returns (address) {
-        return POL_TOKEN;
-    }
-
-    function withdrawPOL() external {
-        IERC20(POL_TOKEN).transfer(msg.sender, payout);
-    }
-}
+import {StubSPOLController} from "./mocks/StubSPOLController.sol";
 
 /// @dev Test contract acts as the PLASMA_VAULT (deploys the executor bound to itself)
 contract SPOLUnstakeExecutorTest is Test {
@@ -110,9 +89,7 @@ contract SPOLUnstakeExecutorTest is Test {
         // then - exactly the freshly claimed delta is forwarded, parked POL stays for sweep
         assertEq(polAmount, claimPayout, "Claim should return the freshly claimed delta");
         assertEq(
-            IERC20(POL).balanceOf(address(this)) - vaultPolBefore,
-            claimPayout,
-            "Vault should receive exactly the delta"
+            IERC20(POL).balanceOf(address(this)) - vaultPolBefore, claimPayout, "Vault should receive exactly the delta"
         );
         assertEq(IERC20(POL).balanceOf(address(executor)), parked, "Parked POL should remain on the executor");
     }

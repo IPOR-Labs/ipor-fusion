@@ -99,7 +99,7 @@ contract SPOLBalanceFuseTest is Test {
         );
 
         uint256 pendingPol = 100e18 + 250e18 + 123456789012345678;
-        (uint256 price, ) = priceOracleMiddlewareProxy.getAssetPrice(POL);
+        (uint256 price,) = priceOracleMiddlewareProxy.getAssetPrice(POL);
         assertGt(price, 0, "POL price should be available on the fork");
 
         // POL is 18 decimals, middleware price is WAD: usd = pendingPol * price / 1e18
@@ -114,7 +114,7 @@ contract SPOLBalanceFuseTest is Test {
         uint256 parked = 42e18;
         deal(POL, executor, parked);
 
-        (uint256 price, ) = priceOracleMiddlewareProxy.getAssetPrice(POL);
+        (uint256 price,) = priceOracleMiddlewareProxy.getAssetPrice(POL);
         assertEq(vault.balanceOf(), (parked * price) / 1e18, "Executor-held POL should be counted");
     }
 
@@ -131,7 +131,7 @@ contract SPOLBalanceFuseTest is Test {
         );
         deal(POL, executor, 50e18);
 
-        (uint256 price, ) = priceOracleMiddlewareProxy.getAssetPrice(POL);
+        (uint256 price,) = priceOracleMiddlewareProxy.getAssetPrice(POL);
         assertEq(vault.balanceOf(), ((100e18 + 50e18) * price) / 1e18, "Pending + executor POL should be summed");
     }
 

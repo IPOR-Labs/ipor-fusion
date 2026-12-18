@@ -5,13 +5,23 @@ import {Test, Vm} from "forge-std/Test.sol";
 import {IERC20} from "@openzeppelin/contracts/interfaces/IERC20.sol";
 import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
 
-import {SPOLUnstakeFuse, SPOLUnstakeFuseEnterData, SPOLUnstakeFuseExitData, SPOLUnstakeFuseSweepData, SPOLUnstakeFuseUnsupportedController, SPOLUnstakeFuseInsufficientPolOut, SPOLUnstakeFuseExecutorNotDeployed} from "../../../contracts/fuses/chains/ethereum/spol/SPOLUnstakeFuse.sol";
+import {
+    SPOLUnstakeFuse,
+    SPOLUnstakeFuseEnterData,
+    SPOLUnstakeFuseExitData,
+    SPOLUnstakeFuseSweepData,
+    SPOLUnstakeFuseUnsupportedController,
+    SPOLUnstakeFuseInsufficientPolOut,
+    SPOLUnstakeFuseExecutorNotDeployed
+} from "../../../contracts/fuses/chains/ethereum/spol/SPOLUnstakeFuse.sol";
 import {SPOLUnstakeExecutor} from "../../../contracts/fuses/chains/ethereum/spol/SPOLUnstakeExecutor.sol";
 import {SPOLBalanceFuse} from "../../../contracts/fuses/chains/ethereum/spol/SPOLBalanceFuse.sol";
 import {ISPOLController, FullNonceDetails} from "../../../contracts/fuses/chains/ethereum/spol/ext/ISPOLController.sol";
 import {PriceOracleMiddleware} from "../../../contracts/price_oracle/PriceOracleMiddleware.sol";
 import {PlasmaVaultConfigLib} from "../../../contracts/libraries/PlasmaVaultConfigLib.sol";
+import {TypeConversionLib} from "../../../contracts/libraries/TypeConversionLib.sol";
 import {PlasmaVaultMock} from "../PlasmaVaultMock.sol";
+import {StubSPOLController} from "./mocks/StubSPOLController.sol";
 
 contract SPOLUnstakeFuseTest is Test {
     address private constant SPOL_CONTROLLER = 0xEaadA411F2600570796c341552b9869DA708a28B;
@@ -31,11 +41,7 @@ contract SPOLUnstakeFuseTest is Test {
     bytes32 private constant EXECUTOR_SLOT = 0xa56afc2a6b08675c3b996ba4937d309d4c4219c04c5fbdd338969f8501e0d200;
 
     event SPOLUnstakeFuseEnter(
-        address version,
-        address controller,
-        uint256 spolAmount,
-        uint256 polAmount,
-        uint256 timestamp
+        address version, address controller, uint256 spolAmount, uint256 polAmount, uint256 timestamp
     );
     event SPOLUnstakeFuseExit(address version, address controller, uint256 polAmount, uint256 timestamp);
     event SPOLUnstakeFuseSweep(address version, address token, uint256 amount, uint256 timestamp);
@@ -115,7 +121,7 @@ contract SPOLUnstakeFuseTest is Test {
         }
         assertApproxEqAbs(pendingPol, expectedPol, nonces.length, "Queued POL should match the conversion rate");
 
-        (uint256 price, ) = priceOracleMiddlewareProxy.getAssetPrice(POL);
+        (uint256 price,) = priceOracleMiddlewareProxy.getAssetPrice(POL);
         assertEq(vault.balanceOf(), (pendingPol * price) / 1e18, "Balance fuse should value the executor's queue");
     }
 
@@ -129,19 +135,21 @@ contract SPOLUnstakeFuseTest is Test {
         // when - first enter deploys and emits ExecutorCreated once
         vm.recordLogs();
         _enter(
-            SPOLUnstakeFuseEnterData({controller: SPOL_CONTROLLER, spolAmount: 100e18, minPolAmountOut: 0, timestamp: 0})
+            SPOLUnstakeFuseEnterData({
+                controller: SPOL_CONTROLLER, spolAmount: 100e18, minPolAmountOut: 0, timestamp: 0
+            })
         );
         address executorAfterFirst = _executor();
         assertEq(
-            _countExecutorCreatedLogs(vm.getRecordedLogs()),
-            1,
-            "First enter should emit ExecutorCreated exactly once"
+            _countExecutorCreatedLogs(vm.getRecordedLogs()), 1, "First enter should emit ExecutorCreated exactly once"
         );
 
         // second enter reuses the executor, no new event
         vm.recordLogs();
         _enter(
-            SPOLUnstakeFuseEnterData({controller: SPOL_CONTROLLER, spolAmount: 100e18, minPolAmountOut: 0, timestamp: 0})
+            SPOLUnstakeFuseEnterData({
+                controller: SPOL_CONTROLLER, spolAmount: 100e18, minPolAmountOut: 0, timestamp: 0
+            })
         );
 
         // then
@@ -160,7 +168,9 @@ contract SPOLUnstakeFuseTest is Test {
         _grantControllerSubstrate();
         deal(SPOL, address(vault), 500e18);
         _enter(
-            SPOLUnstakeFuseEnterData({controller: SPOL_CONTROLLER, spolAmount: 500e18, minPolAmountOut: 0, timestamp: 0})
+            SPOLUnstakeFuseEnterData({
+                controller: SPOL_CONTROLLER, spolAmount: 500e18, minPolAmountOut: 0, timestamp: 0
+            })
         );
 
         address executor = _executor();
@@ -190,7 +200,9 @@ contract SPOLUnstakeFuseTest is Test {
         _grantControllerSubstrate();
         deal(SPOL, address(vault), 500e18);
         _enter(
-            SPOLUnstakeFuseEnterData({controller: SPOL_CONTROLLER, spolAmount: 500e18, minPolAmountOut: 0, timestamp: 0})
+            SPOLUnstakeFuseEnterData({
+                controller: SPOL_CONTROLLER, spolAmount: 500e18, minPolAmountOut: 0, timestamp: 0
+            })
         );
 
         address executor = _executor();
@@ -222,7 +234,9 @@ contract SPOLUnstakeFuseTest is Test {
         _grantControllerSubstrate();
         deal(SPOL, address(vault), 100e18);
         _enter(
-            SPOLUnstakeFuseEnterData({controller: SPOL_CONTROLLER, spolAmount: 100e18, minPolAmountOut: 0, timestamp: 0})
+            SPOLUnstakeFuseEnterData({
+                controller: SPOL_CONTROLLER, spolAmount: 100e18, minPolAmountOut: 0, timestamp: 0
+            })
         );
         address executor = _executor();
 
@@ -258,10 +272,7 @@ contract SPOLUnstakeFuseTest is Test {
         emit SPOLUnstakeFuseEnter(address(unstakeFuse), SPOL_CONTROLLER, spolBalance, expectedPol, block.timestamp);
         _enter(
             SPOLUnstakeFuseEnterData({
-                controller: SPOL_CONTROLLER,
-                spolAmount: 500e18,
-                minPolAmountOut: 0,
-                timestamp: 0
+                controller: SPOL_CONTROLLER, spolAmount: 500e18, minPolAmountOut: 0, timestamp: 0
             })
         );
 
@@ -285,9 +296,7 @@ contract SPOLUnstakeFuseTest is Test {
 
         // then - no nonces and, importantly, no executor deployment
         assertEq(
-            ISPOLController(SPOL_CONTROLLER).getUserOpenNonces(address(vault)).length,
-            0,
-            "No nonces should be created"
+            ISPOLController(SPOL_CONTROLLER).getUserOpenNonces(address(vault)).length, 0, "No nonces should be created"
         );
         assertEq(_executor(), address(0), "No-op enter should not deploy the executor");
     }
@@ -295,7 +304,9 @@ contract SPOLUnstakeFuseTest is Test {
     function testShouldRevertWhenControllerNotGranted() external {
         vm.expectRevert(abi.encodeWithSelector(SPOLUnstakeFuseUnsupportedController.selector, SPOL_CONTROLLER));
         _enter(
-            SPOLUnstakeFuseEnterData({controller: SPOL_CONTROLLER, spolAmount: 100e18, minPolAmountOut: 0, timestamp: 0})
+            SPOLUnstakeFuseEnterData({
+                controller: SPOL_CONTROLLER, spolAmount: 100e18, minPolAmountOut: 0, timestamp: 0
+            })
         );
     }
 
@@ -313,10 +324,7 @@ contract SPOLUnstakeFuseTest is Test {
         );
         _enter(
             SPOLUnstakeFuseEnterData({
-                controller: SPOL_CONTROLLER,
-                spolAmount: spolAmount,
-                minPolAmountOut: expectedPol + 1,
-                timestamp: 0
+                controller: SPOL_CONTROLLER, spolAmount: spolAmount, minPolAmountOut: expectedPol + 1, timestamp: 0
             })
         );
         assertEq(_executor(), address(0), "Failing rate guard should not deploy the executor");
@@ -355,12 +363,117 @@ contract SPOLUnstakeFuseTest is Test {
         _grantControllerSubstrate();
         deal(SPOL, address(vault), 100e18);
         _enter(
-            SPOLUnstakeFuseEnterData({controller: SPOL_CONTROLLER, spolAmount: 100e18, minPolAmountOut: 0, timestamp: 0})
+            SPOLUnstakeFuseEnterData({
+                controller: SPOL_CONTROLLER, spolAmount: 100e18, minPolAmountOut: 0, timestamp: 0
+            })
         );
 
         // when / then - the ~80 checkpoint cooldown cannot be warped on a fork
         vm.expectRevert(abi.encodeWithSelector(ISPOLController.NoNoncesReady.selector, _executor()));
         _exit(SPOLUnstakeFuseExitData({controller: SPOL_CONTROLLER, timestamp: 0}));
+    }
+
+    function testShouldExitAndForwardClaimedPolToVault() external {
+        // given - stub controller (the real cooldown cannot be warped) granted as the substrate
+        uint256 claimPayout = 75e18;
+        StubSPOLController stub = new StubSPOLController(POL);
+        deal(POL, address(stub), claimPayout);
+        stub.setPayout(claimPayout);
+        _grantSubstrate(address(stub));
+        address executor = _forceDeployExecutor();
+
+        uint256 operationTimestamp = 1_753_000_000;
+
+        // when
+        vm.expectEmit(true, true, true, true, address(vault));
+        emit SPOLUnstakeFuseExit(address(unstakeFuse), address(stub), claimPayout, operationTimestamp);
+        _exit(SPOLUnstakeFuseExitData({controller: address(stub), timestamp: operationTimestamp}));
+
+        // then
+        assertEq(IERC20(POL).balanceOf(address(vault)), claimPayout, "Vault should receive the claimed POL");
+        assertEq(IERC20(POL).balanceOf(executor), 0, "Executor should forward everything it claimed");
+    }
+
+    function testShouldEnterTransient() external {
+        // given
+        _grantControllerSubstrate();
+        uint256 spolAmount = 300e18;
+        deal(SPOL, address(vault), spolAmount);
+        uint256 expectedPol = ISPOLController(SPOL_CONTROLLER).convertSPOLtoPOL(spolAmount);
+        uint256 operationTimestamp = 1_753_000_000;
+
+        bytes32[] memory inputs = new bytes32[](4);
+        inputs[0] = TypeConversionLib.toBytes32(SPOL_CONTROLLER);
+        inputs[1] = TypeConversionLib.toBytes32(spolAmount);
+        inputs[2] = TypeConversionLib.toBytes32(expectedPol);
+        inputs[3] = TypeConversionLib.toBytes32(operationTimestamp);
+        vault.setInputs(address(unstakeFuse), inputs);
+
+        // when
+        vm.expectEmit(true, true, true, true, address(vault));
+        emit SPOLUnstakeFuseEnter(address(unstakeFuse), SPOL_CONTROLLER, spolAmount, expectedPol, operationTimestamp);
+        vault.execute(address(unstakeFuse), abi.encodeWithSignature("enterTransient()"));
+
+        // then
+        bytes32[] memory outputs = vault.getOutputs(address(unstakeFuse));
+        assertEq(outputs.length, 1, "Should write exactly one output");
+        assertEq(TypeConversionLib.toUint256(outputs[0]), expectedPol, "Output should be the queued POL");
+
+        address executor = _executor();
+        assertTrue(executor != address(0), "Executor should be deployed");
+        assertEq(IERC20(SPOL).balanceOf(address(vault)), 0, "Vault sPOL should be burned");
+        assertGt(
+            ISPOLController(SPOL_CONTROLLER).getUserOpenNonces(executor).length,
+            0,
+            "Unstake nonces should accrue to the executor"
+        );
+    }
+
+    function testShouldExitTransient() external {
+        // given
+        uint256 claimPayout = 40e18;
+        StubSPOLController stub = new StubSPOLController(POL);
+        deal(POL, address(stub), claimPayout);
+        stub.setPayout(claimPayout);
+        _grantSubstrate(address(stub));
+        _forceDeployExecutor();
+        uint256 operationTimestamp = 1_753_000_000;
+
+        bytes32[] memory inputs = new bytes32[](2);
+        inputs[0] = TypeConversionLib.toBytes32(address(stub));
+        inputs[1] = TypeConversionLib.toBytes32(operationTimestamp);
+        vault.setInputs(address(unstakeFuse), inputs);
+
+        // when
+        vm.expectEmit(true, true, true, true, address(vault));
+        emit SPOLUnstakeFuseExit(address(unstakeFuse), address(stub), claimPayout, operationTimestamp);
+        vault.execute(address(unstakeFuse), abi.encodeWithSignature("exitTransient()"));
+
+        // then
+        bytes32[] memory outputs = vault.getOutputs(address(unstakeFuse));
+        assertEq(outputs.length, 1, "Should write exactly one output");
+        assertEq(TypeConversionLib.toUint256(outputs[0]), claimPayout, "Output should be the delivered POL");
+        assertEq(IERC20(POL).balanceOf(address(vault)), claimPayout, "Vault should receive the claimed POL");
+    }
+
+    function testShouldRevertExitTransientWhenNoNonceMaturedYet() external {
+        // given
+        _grantControllerSubstrate();
+        deal(SPOL, address(vault), 100e18);
+        _enter(
+            SPOLUnstakeFuseEnterData({
+                controller: SPOL_CONTROLLER, spolAmount: 100e18, minPolAmountOut: 0, timestamp: 0
+            })
+        );
+
+        bytes32[] memory inputs = new bytes32[](2);
+        inputs[0] = TypeConversionLib.toBytes32(SPOL_CONTROLLER);
+        inputs[1] = bytes32(0);
+        vault.setInputs(address(unstakeFuse), inputs);
+
+        // when / then - the controller's error bubbles through the transient entry point unchanged
+        vm.expectRevert(abi.encodeWithSelector(ISPOLController.NoNoncesReady.selector, _executor()));
+        vault.execute(address(unstakeFuse), abi.encodeWithSignature("exitTransient()"));
     }
 
     function _enter(SPOLUnstakeFuseEnterData memory data) private {
@@ -392,5 +505,16 @@ contract SPOLUnstakeFuseTest is Test {
         bytes32[] memory substrates = new bytes32[](1);
         substrates[0] = PlasmaVaultConfigLib.addressToBytes32(SPOL_CONTROLLER);
         vault.grantMarketSubstrates(MARKET_ID, substrates);
+    }
+
+    function _grantSubstrate(address controller) private {
+        bytes32[] memory substrates = new bytes32[](1);
+        substrates[0] = PlasmaVaultConfigLib.addressToBytes32(controller);
+        vault.grantMarketSubstrates(MARKET_ID, substrates);
+    }
+
+    function _forceDeployExecutor() private returns (address executor) {
+        executor = address(new SPOLUnstakeExecutor(address(vault)));
+        vm.store(address(vault), EXECUTOR_SLOT, bytes32(uint256(uint160(executor))));
     }
 }
