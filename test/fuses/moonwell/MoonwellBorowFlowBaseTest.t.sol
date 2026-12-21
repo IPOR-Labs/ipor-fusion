@@ -2,6 +2,7 @@
 pragma solidity 0.8.30;
 
 import {Test} from "forge-std/Test.sol";
+import {Vm} from "forge-std/Vm.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 
 import {PlasmaVault, FuseAction} from "../../../contracts/vaults/PlasmaVault.sol";
@@ -10,10 +11,21 @@ import {TypeConversionLib} from "../../../contracts/libraries/TypeConversionLib.
 import {IporFusionAccessManager} from "../../../contracts/managers/access/IporFusionAccessManager.sol";
 import {RewardsClaimManager} from "../../../contracts/managers/rewards/RewardsClaimManager.sol";
 import {PriceOracleMiddleware} from "../../../contracts/price_oracle/PriceOracleMiddleware.sol";
-import {MoonwellBorrowFuseEnterData, MoonwellBorrowFuseExitData} from "../../../contracts/fuses/moonwell/MoonwellBorrowFuse.sol";
-import {MoonwellEnableMarketFuseEnterData, MoonwellEnableMarketFuseExitData} from "../../../contracts/fuses/moonwell/MoonwellEnableMarketFuse.sol";
+import {
+    MoonwellBorrowFuseEnterData,
+    MoonwellBorrowFuseExitData
+} from "../../../contracts/fuses/moonwell/MoonwellBorrowFuse.sol";
+import {
+    MoonwellEnableMarketFuseEnterData,
+    MoonwellEnableMarketFuseExitData
+} from "../../../contracts/fuses/moonwell/MoonwellEnableMarketFuse.sol";
 import {MoonwellSupplyFuseEnterData} from "../../../contracts/fuses/moonwell/MoonwellSupplyFuse.sol";
-import {TransientStorageSetInputsFuse, TransientStorageSetInputsFuseEnterData} from "../../../contracts/fuses/transient_storage/TransientStorageSetInputsFuse.sol";
+import {
+    TransientStorageSetInputsFuse,
+    TransientStorageSetInputsFuseEnterData
+} from "../../../contracts/fuses/transient_storage/TransientStorageSetInputsFuse.sol";
+import {VenusTransientOutputsProbeFuse} from "../venus/VenusTestMocks.sol";
+import {IVenusComptroller} from "../venus/VenusTestInterfaces.sol";
 import {IporFusionAccessManagerHelper} from "../../test_helpers/IporFusionAccessManagerHelper.sol";
 import {MoonwellHelper, MoonWellAddresses} from "../../test_helpers/MoonwellHelper.sol";
 import {PlasmaVaultHelper, DeployMinimalPlasmaVaultParams} from "../../test_helpers/PlasmaVaultHelper.sol";
@@ -35,6 +47,7 @@ contract MoonwellBorowFlowBaseTest is Test {
     IporFusionAccessManager private _accessManager;
     MoonWellAddresses private _moonwellAddresses;
     address private _transientStorageSetInputsFuse;
+    VenusTransientOutputsProbeFuse private _probeFuse;
 
     function setUp() public {
         // Fork Base network
@@ -82,8 +95,10 @@ contract MoonwellBorowFlowBaseTest is Test {
 
         // Add TransientStorageSetInputsFuse to vault
         _transientStorageSetInputsFuse = address(new TransientStorageSetInputsFuse());
-        address[] memory transientFuses = new address[](1);
+        _probeFuse = new VenusTransientOutputsProbeFuse(IporFusionMarkets.MOONWELL);
+        address[] memory transientFuses = new address[](2);
         transientFuses[0] = _transientStorageSetInputsFuse;
+        transientFuses[1] = address(_probeFuse);
         vm.startPrank(TestAddresses.FUSE_MANAGER);
         _plasmaVault.addFusesToVault(transientFuses);
         vm.stopPrank();
@@ -109,7 +124,8 @@ contract MoonwellBorowFlowBaseTest is Test {
         uint256 supplyAmount = 50e18;
         MoonwellSupplyFuseEnterData memory supplyData = MoonwellSupplyFuseEnterData({
             asset: TestAddresses.BASE_WSTETH,
-            amount: supplyAmount
+            amount: supplyAmount,
+            minMTokenAmountOut: 0
         });
 
         // Setup enable market action
@@ -132,7 +148,7 @@ contract MoonwellBorowFlowBaseTest is Test {
         // Supply action
         actions[0] = FuseAction({
             fuse: _moonwellAddresses.suppluFuse,
-            data: abi.encodeWithSignature("enter((address,uint256))", supplyData)
+            data: abi.encodeWithSignature("enter((address,uint256,uint256))", supplyData)
         });
 
         // Enable market action
@@ -207,6 +223,13 @@ contract MoonwellBorowFlowBaseTest is Test {
         // Verify final state
         PositionState memory finalState = _getPositionState();
         _verifyFinalState(finalState);
+        assertFalse(
+            IVenusComptroller(TestAddresses.BASE_MOONWELL_COMPTROLLER).checkMembership(
+                address(_plasmaVault),
+                TestAddresses.BASE_M_WSTETH
+            ),
+            "mWSTETH membership must be gone after repay and exit"
+        );
     }
 
     // Helper struct to store position state
@@ -292,7 +315,8 @@ contract MoonwellBorowFlowBaseTest is Test {
         // Supply data
         MoonwellSupplyFuseEnterData memory supplyData = MoonwellSupplyFuseEnterData({
             asset: TestAddresses.BASE_WSTETH,
-            amount: supplyAmount
+            amount: supplyAmount,
+            minMTokenAmountOut: 0
         });
 
         // Enable market data
@@ -311,7 +335,7 @@ contract MoonwellBorowFlowBaseTest is Test {
         FuseAction[] memory actions = new FuseAction[](3);
         actions[0] = FuseAction({
             fuse: _moonwellAddresses.suppluFuse,
-            data: abi.encodeWithSignature("enter((address,uint256))", supplyData)
+            data: abi.encodeWithSignature("enter((address,uint256,uint256))", supplyData)
         });
         actions[1] = FuseAction({
             fuse: _moonwellAddresses.enableMarketFuse,
@@ -326,13 +350,16 @@ contract MoonwellBorowFlowBaseTest is Test {
     }
 
     /// @notice Tests enabling Moonwell markets using transient storage
-    /// @dev Verifies that enterTransient() correctly reads inputs from transient storage and enables markets
+    /// @dev Verifies that enterTransient() reads inputs from transient storage, enters the market (comptroller
+    ///      membership flips from false to true), emits exactly one MoonwellMarketEnabled from the vault and writes
+    ///      the outputs [1, mWSTETH]
     function testShouldEnableMarketsUsingTransientStorage() public {
         // Setup supply action - 50 wstETH
         uint256 supplyAmount = 50e18;
         MoonwellSupplyFuseEnterData memory supplyData = MoonwellSupplyFuseEnterData({
             asset: TestAddresses.BASE_WSTETH,
-            amount: supplyAmount
+            amount: supplyAmount,
+            minMTokenAmountOut: 0
         });
 
         // Prepare transient inputs for enable market
@@ -347,16 +374,12 @@ contract MoonwellBorowFlowBaseTest is Test {
         inputsByFuse[0][0] = TypeConversionLib.toBytes32(marketsToEnable.length);
         inputsByFuse[0][1] = TypeConversionLib.toBytes32(marketsToEnable[0]);
 
-        // Create FuseAction array with three actions
-        FuseAction[] memory actions = new FuseAction[](3);
-
-        // Supply action
+        // supply, set inputs, enterTransient, probe
+        FuseAction[] memory actions = new FuseAction[](4);
         actions[0] = FuseAction({
             fuse: _moonwellAddresses.suppluFuse,
-            data: abi.encodeWithSignature("enter((address,uint256))", supplyData)
+            data: abi.encodeWithSignature("enter((address,uint256,uint256))", supplyData)
         });
-
-        // Action 1: Set inputs to transient storage
         actions[1] = FuseAction({
             fuse: _transientStorageSetInputsFuse,
             data: abi.encodeWithSignature(
@@ -364,31 +387,53 @@ contract MoonwellBorowFlowBaseTest is Test {
                 TransientStorageSetInputsFuseEnterData({fuse: fusesToSet, inputsByFuse: inputsByFuse})
             )
         });
-
-        // Action 2: Call enterTransient()
         actions[2] = FuseAction({
             fuse: _moonwellAddresses.enableMarketFuse,
             data: abi.encodeWithSignature("enterTransient()")
         });
+        actions[3] = _probeAction(_moonwellAddresses.enableMarketFuse);
 
-        // Initial balance checks
         uint256 initialMoonwellBalance = _plasmaVault.totalAssetsInMarket(IporFusionMarkets.MOONWELL);
+        assertFalse(
+            IVenusComptroller(TestAddresses.BASE_MOONWELL_COMPTROLLER).checkMembership(
+                address(_plasmaVault),
+                TestAddresses.BASE_M_WSTETH
+            ),
+            "mWSTETH must not be a collateral market before the action"
+        );
 
-        // Execute all actions
-        vm.startPrank(TestAddresses.ALPHA);
+        vm.recordLogs();
+        vm.prank(TestAddresses.ALPHA);
         _plasmaVault.execute(actions);
-        vm.stopPrank();
+        Vm.Log[] memory logs = vm.getRecordedLogs();
 
-        // Final balance checks
         uint256 finalMoonwellBalance = _plasmaVault.totalAssetsInMarket(IporFusionMarkets.MOONWELL);
 
-        // Assert balances
+        assertTrue(
+            IVenusComptroller(TestAddresses.BASE_MOONWELL_COMPTROLLER).checkMembership(
+                address(_plasmaVault),
+                TestAddresses.BASE_M_WSTETH
+            ),
+            "mWSTETH must be a collateral market after enterTransient"
+        );
+        assertEq(
+            _countLogs(logs, address(_plasmaVault), keccak256("MoonwellMarketEnabled(address,address[])")),
+            1,
+            "exactly one MoonwellMarketEnabled"
+        );
+        bytes32[] memory outputs = _probedOutputs(logs);
+        assertEq(outputs.length, 2, "outputs length");
+        assertEq(outputs[0], bytes32(uint256(1)), "one market returned");
+        assertEq(outputs[1], TypeConversionLib.toBytes32(TestAddresses.BASE_M_WSTETH), "mWSTETH returned");
+
         assertApproxEqAbs(initialMoonwellBalance, 0, ERROR_DELTA, "Initial Moonwell balance should be 0");
         assertApproxEqAbs(finalMoonwellBalance, 49999999999940971518, ERROR_DELTA, "Final Moonwell balance incorrect");
     }
 
     /// @notice Tests disabling Moonwell markets using transient storage
-    /// @dev Verifies that exitTransient() correctly reads inputs from transient storage and disables markets
+    /// @dev Verifies that exitTransient() reads inputs from transient storage, exits the market once the debt is
+    ///      repaid (comptroller membership flips from true to false), emits exactly one MoonwellMarketDisabled
+    ///      and writes the outputs [1, mWSTETH]
     function testShouldDisableMarketsUsingTransientStorage() public {
         // Setup: First create position with enabled market
         uint256 supplyAmount = 50e18;
@@ -411,32 +456,89 @@ contract MoonwellBorowFlowBaseTest is Test {
         inputsByFuse[0][0] = TypeConversionLib.toBytes32(marketsToExit.length);
         inputsByFuse[0][1] = TypeConversionLib.toBytes32(marketsToExit[0]);
 
-        // Create FuseAction array with two actions
-        FuseAction[] memory actions = new FuseAction[](2);
-
-        // Action 1: Set inputs to transient storage
+        // repay, set inputs, exitTransient, probe
+        FuseAction[] memory actions = new FuseAction[](4);
         actions[0] = FuseAction({
+            fuse: _moonwellAddresses.borrowFuse,
+            data: abi.encodeWithSignature(
+                "exit((address,uint256))",
+                MoonwellBorrowFuseExitData({asset: TestAddresses.BASE_CBETH, amount: borrowAmount})
+            )
+        });
+        actions[1] = FuseAction({
             fuse: _transientStorageSetInputsFuse,
             data: abi.encodeWithSignature(
                 "enter((address[],bytes32[][]))",
                 TransientStorageSetInputsFuseEnterData({fuse: fusesToSet, inputsByFuse: inputsByFuse})
             )
         });
-
-        // Action 2: Call exitTransient()
-        actions[1] = FuseAction({
+        actions[2] = FuseAction({
             fuse: _moonwellAddresses.enableMarketFuse,
             data: abi.encodeWithSignature("exitTransient()")
         });
+        actions[3] = _probeAction(_moonwellAddresses.enableMarketFuse);
 
-        // Execute actions
-        vm.startPrank(TestAddresses.ALPHA);
+        assertTrue(
+            IVenusComptroller(TestAddresses.BASE_MOONWELL_COMPTROLLER).checkMembership(
+                address(_plasmaVault),
+                TestAddresses.BASE_M_WSTETH
+            ),
+            "mWSTETH must be a collateral market before the action"
+        );
+
+        vm.recordLogs();
+        vm.prank(TestAddresses.ALPHA);
         _plasmaVault.execute(actions);
-        vm.stopPrank();
+        Vm.Log[] memory logs = vm.getRecordedLogs();
 
-        // Verify that market was disabled (we can't directly check, but the action should succeed)
-        // The market should be successfully disabled without errors
-        assertTrue(true, "Market disabled successfully");
+        assertFalse(
+            IVenusComptroller(TestAddresses.BASE_MOONWELL_COMPTROLLER).checkMembership(
+                address(_plasmaVault),
+                TestAddresses.BASE_M_WSTETH
+            ),
+            "mWSTETH must not be a collateral market after exitTransient"
+        );
+        assertEq(
+            _countLogs(logs, address(_plasmaVault), keccak256("MoonwellMarketDisabled(address,address)")),
+            1,
+            "exactly one MoonwellMarketDisabled"
+        );
+        bytes32[] memory outputs = _probedOutputs(logs);
+        assertEq(outputs.length, 2, "outputs length");
+        assertEq(outputs[0], bytes32(uint256(1)), "one market returned");
+        assertEq(outputs[1], TypeConversionLib.toBytes32(TestAddresses.BASE_M_WSTETH), "mWSTETH returned");
+    }
+
+    function _probeAction(address fuse_) private view returns (FuseAction memory) {
+        return FuseAction(address(_probeFuse), abi.encodeCall(VenusTransientOutputsProbeFuse.probe, (fuse_)));
+    }
+
+    function _countLogs(
+        Vm.Log[] memory logs_,
+        address emitter_,
+        bytes32 topic0_
+    ) private pure returns (uint256 count_) {
+        for (uint256 i; i < logs_.length; ++i) {
+            if (logs_[i].emitter == emitter_ && logs_[i].topics.length > 0 && logs_[i].topics[0] == topic0_) {
+                ++count_;
+            }
+        }
+    }
+
+    function _probedOutputs(Vm.Log[] memory logs_) private view returns (bytes32[] memory) {
+        bytes32 topic = keccak256("TransientOutputs(bytes32[])");
+        uint256 hits;
+        bytes32[] memory outputs;
+        for (uint256 i; i < logs_.length; ++i) {
+            if (
+                logs_[i].emitter == address(_plasmaVault) && logs_[i].topics.length > 0 && logs_[i].topics[0] == topic
+            ) {
+                outputs = abi.decode(logs_[i].data, (bytes32[]));
+                ++hits;
+            }
+        }
+        assertEq(hits, 1, "exactly one TransientOutputs event");
+        return outputs;
     }
 
     /// @notice Tests borrowing assets from Moonwell using transient storage
@@ -446,7 +548,8 @@ contract MoonwellBorowFlowBaseTest is Test {
         uint256 supplyAmount = 50e18;
         MoonwellSupplyFuseEnterData memory supplyData = MoonwellSupplyFuseEnterData({
             asset: TestAddresses.BASE_WSTETH,
-            amount: supplyAmount
+            amount: supplyAmount,
+            minMTokenAmountOut: 0
         });
 
         address[] memory marketsToEnable = new address[](1);
@@ -473,7 +576,7 @@ contract MoonwellBorowFlowBaseTest is Test {
         // Supply action
         actions[0] = FuseAction({
             fuse: _moonwellAddresses.suppluFuse,
-            data: abi.encodeWithSignature("enter((address,uint256))", supplyData)
+            data: abi.encodeWithSignature("enter((address,uint256,uint256))", supplyData)
         });
 
         // Enable market action

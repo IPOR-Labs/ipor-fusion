@@ -8,9 +8,15 @@ import {PlasmaVault, FuseAction} from "../../../contracts/vaults/PlasmaVault.sol
 import {IporFusionMarkets} from "../../../contracts/libraries/IporFusionMarkets.sol";
 import {TypeConversionLib} from "../../../contracts/libraries/TypeConversionLib.sol";
 import {PriceOracleMiddleware} from "../../../contracts/price_oracle/PriceOracleMiddleware.sol";
-import {MoonwellSupplyFuseEnterData, MoonwellSupplyFuseExitData} from "../../../contracts/fuses/moonwell/MoonwellSupplyFuse.sol";
+import {
+    MoonwellSupplyFuseEnterData,
+    MoonwellSupplyFuseExitData
+} from "../../../contracts/fuses/moonwell/MoonwellSupplyFuse.sol";
 import {MoonwellHelperLib} from "../../../contracts/fuses/moonwell/MoonwellHelperLib.sol";
-import {TransientStorageSetInputsFuse, TransientStorageSetInputsFuseEnterData} from "../../../contracts/fuses/transient_storage/TransientStorageSetInputsFuse.sol";
+import {
+    TransientStorageSetInputsFuse,
+    TransientStorageSetInputsFuseEnterData
+} from "../../../contracts/fuses/transient_storage/TransientStorageSetInputsFuse.sol";
 import {IporFusionAccessManager} from "../../../contracts/managers/access/IporFusionAccessManager.sol";
 import {RewardsClaimManager} from "../../../contracts/managers/rewards/RewardsClaimManager.sol";
 import {PlasmaVaultHelper, DeployMinimalPlasmaVaultParams} from "../../test_helpers/PlasmaVaultHelper.sol";
@@ -98,14 +104,15 @@ contract MoonwellSupplyFuseBaseTest is Test {
         // Prepare supply action
         MoonwellSupplyFuseEnterData memory enterData = MoonwellSupplyFuseEnterData({
             asset: _UNDERLYING_TOKEN,
-            amount: supplyAmount
+            amount: supplyAmount,
+            minMTokenAmountOut: 0
         });
 
         // Create FuseAction for supply
         FuseAction[] memory actions = new FuseAction[](1);
         actions[0] = FuseAction({
             fuse: _moonwellAddresses.suppluFuse,
-            data: abi.encodeWithSignature("enter((address,uint256))", enterData)
+            data: abi.encodeWithSignature("enter((address,uint256,uint256))", enterData)
         });
 
         uint256 totalAssetBefore = _plasmaVault.totalAssets();
@@ -132,13 +139,14 @@ contract MoonwellSupplyFuseBaseTest is Test {
 
         MoonwellSupplyFuseEnterData memory firstEnterData = MoonwellSupplyFuseEnterData({
             asset: TestAddresses.BASE_USDC,
-            amount: firstSupplyAmount
+            amount: firstSupplyAmount,
+            minMTokenAmountOut: 0
         });
 
         FuseAction[] memory firstActions = new FuseAction[](1);
         firstActions[0] = FuseAction({
             fuse: _moonwellAddresses.suppluFuse,
-            data: abi.encodeWithSignature("enter((address,uint256))", firstEnterData)
+            data: abi.encodeWithSignature("enter((address,uint256,uint256))", firstEnterData)
         });
 
         uint256 totalAssetBefore = _plasmaVault.totalAssets();
@@ -166,13 +174,14 @@ contract MoonwellSupplyFuseBaseTest is Test {
 
         MoonwellSupplyFuseEnterData memory secondEnterData = MoonwellSupplyFuseEnterData({
             asset: TestAddresses.BASE_USDC,
-            amount: secondSupplyAmount
+            amount: secondSupplyAmount,
+            minMTokenAmountOut: 0
         });
 
         FuseAction[] memory secondActions = new FuseAction[](1);
         secondActions[0] = FuseAction({
             fuse: _moonwellAddresses.suppluFuse,
-            data: abi.encodeWithSignature("enter((address,uint256))", secondEnterData)
+            data: abi.encodeWithSignature("enter((address,uint256,uint256))", secondEnterData)
         });
 
         // Execute second supply
@@ -216,13 +225,14 @@ contract MoonwellSupplyFuseBaseTest is Test {
         // Prepare supply action
         MoonwellSupplyFuseEnterData memory enterData = MoonwellSupplyFuseEnterData({
             asset: TestAddresses.BASE_USDC,
-            amount: supplyAmount
+            amount: supplyAmount,
+            minMTokenAmountOut: 0
         });
 
         FuseAction[] memory supplyActions = new FuseAction[](1);
         supplyActions[0] = FuseAction({
             fuse: _moonwellAddresses.suppluFuse,
-            data: abi.encodeWithSignature("enter((address,uint256))", enterData)
+            data: abi.encodeWithSignature("enter((address,uint256,uint256))", enterData)
         });
 
         uint256 totalAssetBefore = _plasmaVault.totalAssets();
@@ -343,13 +353,14 @@ contract MoonwellSupplyFuseBaseTest is Test {
     function _executeSupply(uint256 amount) internal {
         MoonwellSupplyFuseEnterData memory enterData = MoonwellSupplyFuseEnterData({
             asset: TestAddresses.BASE_USDC,
-            amount: amount
+            amount: amount,
+            minMTokenAmountOut: 0
         });
 
         FuseAction[] memory actions = new FuseAction[](1);
         actions[0] = FuseAction({
             fuse: _moonwellAddresses.suppluFuse,
-            data: abi.encodeWithSignature("enter((address,uint256))", enterData)
+            data: abi.encodeWithSignature("enter((address,uint256,uint256))", enterData)
         });
 
         vm.prank(TestAddresses.ALPHA);
@@ -377,13 +388,17 @@ contract MoonwellSupplyFuseBaseTest is Test {
         uint256 supplyAmount = 500e6;
 
         // Prepare supply action with DAI (unsupported asset)
-        MoonwellSupplyFuseEnterData memory enterData = MoonwellSupplyFuseEnterData({asset: _DAI, amount: supplyAmount});
+        MoonwellSupplyFuseEnterData memory enterData = MoonwellSupplyFuseEnterData({
+            asset: _DAI,
+            amount: supplyAmount,
+            minMTokenAmountOut: 0
+        });
 
         // Create FuseAction for supply
         FuseAction[] memory actions = new FuseAction[](1);
         actions[0] = FuseAction({
             fuse: _moonwellAddresses.suppluFuse,
-            data: abi.encodeWithSignature("enter((address,uint256))", enterData)
+            data: abi.encodeWithSignature("enter((address,uint256,uint256))", enterData)
         });
 
         // Execute supply through PlasmaVault - should revert
@@ -405,9 +420,10 @@ contract MoonwellSupplyFuseBaseTest is Test {
         fusesToSet[0] = _moonwellAddresses.suppluFuse;
 
         bytes32[][] memory inputsByFuse = new bytes32[][](1);
-        inputsByFuse[0] = new bytes32[](2);
+        inputsByFuse[0] = new bytes32[](3);
         inputsByFuse[0][0] = TypeConversionLib.toBytes32(_UNDERLYING_TOKEN);
         inputsByFuse[0][1] = TypeConversionLib.toBytes32(supplyAmount);
+        inputsByFuse[0][2] = TypeConversionLib.toBytes32(uint256(0));
 
         // Create FuseAction array with two actions
         FuseAction[] memory calls = new FuseAction[](2);

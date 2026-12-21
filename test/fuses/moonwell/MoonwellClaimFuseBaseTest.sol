@@ -14,7 +14,10 @@ import {IporFusionAccessManager} from "../../../contracts/managers/access/IporFu
 import {MoonwellHelper, MoonWellAddresses} from "../../test_helpers/MoonwellHelper.sol";
 import {MoonwellSupplyFuseEnterData} from "../../../contracts/fuses/moonwell/MoonwellSupplyFuse.sol";
 import {RewardsClaimManager} from "../../../contracts/managers/rewards/RewardsClaimManager.sol";
-import {MoonwellClaimFuse, MoonwellClaimFuseData} from "../../../contracts/rewards_fuses/moonwell/MoonwellClaimFuse.sol";
+import {
+    MoonwellClaimFuse,
+    MoonwellClaimFuseData
+} from "../../../contracts/rewards_fuses/moonwell/MoonwellClaimFuse.sol";
 
 contract MoonwellClaimFuseBaseTest is Test {
     using PriceOracleMiddlewareHelper for PriceOracleMiddleware;
@@ -99,14 +102,15 @@ contract MoonwellClaimFuseBaseTest is Test {
         // Prepare supply action
         MoonwellSupplyFuseEnterData memory enterData = MoonwellSupplyFuseEnterData({
             asset: _UNDERLYING_TOKEN,
-            amount: supplyAmount
+            amount: supplyAmount,
+            minMTokenAmountOut: 0
         });
 
         // Create FuseAction for supply
         FuseAction[] memory actions = new FuseAction[](1);
         actions[0] = FuseAction({
             fuse: _moonwellAddresses.suppluFuse,
-            data: abi.encodeWithSignature("enter((address,uint256))", enterData)
+            data: abi.encodeWithSignature("enter((address,uint256,uint256))", enterData)
         });
 
         // Execute supply through PlasmaVault

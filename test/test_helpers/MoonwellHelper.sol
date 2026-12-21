@@ -26,6 +26,11 @@ struct MoonWellAddresses {
 library MoonwellHelper {
     using PlasmaVaultHelper for PlasmaVault;
 
+    /// @dev Minimum health factor of the supply, borrow and enable-market fuses (IL-9860) in the Base suites: 1e18
+    ///      keeps the Moonwell limit as the only limit, so the Base flows are unchanged; the overload of
+    ///      `addFullMarket` with a minimum sets a higher one (the health factor suites on Base and Venus).
+    uint256 internal constant MIN_HEALTH_FACTOR = 1e18;
+
     function addSupplyToMarket(
         PlasmaVault plasmaVault_,
         address[] memory mTokens,
@@ -38,7 +43,11 @@ library MoonwellHelper {
         vm_.stopPrank();
 
         vm_.startPrank(TestAddresses.FUSE_MANAGER);
-        moonwellAddresses.suppluFuse = _addSupplyFuse(plasmaVault_);
+        moonwellAddresses.suppluFuse = _addSupplyFuse(
+            plasmaVault_,
+            TestAddresses.BASE_MOONWELL_COMPTROLLER,
+            MIN_HEALTH_FACTOR
+        );
         moonwellAddresses.balanceFuse = _addBalanceFuse(plasmaVault_);
         vm_.stopPrank();
 
@@ -51,6 +60,18 @@ library MoonwellHelper {
         address comptroller_,
         Vm vm_
     ) internal returns (MoonWellAddresses memory moonwellAddresses) {
+        return addFullMarket(plasmaVault_, mTokens_, comptroller_, MIN_HEALTH_FACTOR, vm_);
+    }
+
+    /// @notice Same as the overload without the minimum, with the minimum health factor (WAD) of the supply, borrow
+    ///         and enable-market fuses given by the caller
+    function addFullMarket(
+        PlasmaVault plasmaVault_,
+        address[] memory mTokens_,
+        address comptroller_,
+        uint256 minHealthFactor_,
+        Vm vm_
+    ) internal returns (MoonWellAddresses memory moonwellAddresses) {
         vm_.startPrank(TestAddresses.FUSE_MANAGER);
         _addSubstratesToMarket(plasmaVault_, mTokens_);
         _addSubstratesToBalanceERC20Fuse(plasmaVault_, mTokens_);
@@ -58,20 +79,22 @@ library MoonwellHelper {
         vm_.stopPrank();
 
         vm_.startPrank(TestAddresses.FUSE_MANAGER);
-        moonwellAddresses.suppluFuse = _addSupplyFuse(plasmaVault_);
+        moonwellAddresses.suppluFuse = _addSupplyFuse(plasmaVault_, comptroller_, minHealthFactor_);
         moonwellAddresses.balanceFuse = _addBalanceFuse(plasmaVault_);
-        moonwellAddresses.enableMarketFuse = _addEnableMarketFuse(plasmaVault_, comptroller_);
-        moonwellAddresses.borrowFuse = _addBorrowFuse(plasmaVault_);
+        moonwellAddresses.enableMarketFuse = _addEnableMarketFuse(plasmaVault_, comptroller_, minHealthFactor_);
+        moonwellAddresses.borrowFuse = _addBorrowFuse(plasmaVault_, comptroller_, minHealthFactor_);
         vm_.stopPrank();
     }
 
     function _addEnableMarketFuse(
         PlasmaVault plasmaVault_,
-        address comptroller_
+        address comptroller_,
+        uint256 minHealthFactor_
     ) private returns (address enableMarketFuseAddress) {
         MoonwellEnableMarketFuse moonwellEnableMarketFuse = new MoonwellEnableMarketFuse(
             IporFusionMarkets.MOONWELL,
-            comptroller_
+            comptroller_,
+            minHealthFactor_
         );
         address[] memory fuses = new address[](1);
         fuses[0] = address(moonwellEnableMarketFuse);
@@ -80,8 +103,16 @@ library MoonwellHelper {
         return fuses[0];
     }
 
-    function _addBorrowFuse(PlasmaVault plasmaVault_) private returns (address borrowFuse) {
-        MoonwellBorrowFuse moonwellBorrowFuse = new MoonwellBorrowFuse(IporFusionMarkets.MOONWELL);
+    function _addBorrowFuse(
+        PlasmaVault plasmaVault_,
+        address comptroller_,
+        uint256 minHealthFactor_
+    ) private returns (address borrowFuse) {
+        MoonwellBorrowFuse moonwellBorrowFuse = new MoonwellBorrowFuse(
+            IporFusionMarkets.MOONWELL,
+            comptroller_,
+            minHealthFactor_
+        );
         address[] memory fuses = new address[](1);
         fuses[0] = address(moonwellBorrowFuse);
         plasmaVault_.addFusesToVault(fuses);
@@ -99,8 +130,16 @@ library MoonwellHelper {
         plasmaVault_.addSubstratesToMarket(IporFusionMarkets.MOONWELL, substrates);
     }
 
-    function _addSupplyFuse(PlasmaVault plasmaVault_) private returns (address suppluFuse) {
-        MoonwellSupplyFuse moonwellSupplyFuse = new MoonwellSupplyFuse(IporFusionMarkets.MOONWELL);
+    function _addSupplyFuse(
+        PlasmaVault plasmaVault_,
+        address comptroller_,
+        uint256 minHealthFactor_
+    ) private returns (address suppluFuse) {
+        MoonwellSupplyFuse moonwellSupplyFuse = new MoonwellSupplyFuse(
+            IporFusionMarkets.MOONWELL,
+            comptroller_,
+            minHealthFactor_
+        );
 
         address[] memory fuses = new address[](1);
         fuses[0] = address(moonwellSupplyFuse);
