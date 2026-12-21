@@ -158,7 +158,7 @@ contract MoonwellSupplyFuseInstantWithdrawCashForkTest is Test {
         assertLe(_positionUnderlying(), positionBefore - 1_000e6 + 1, "Moonwell position reduced");
     }
 
-    /// @notice Case 4 (D-010): the ALPHA exit is not capped at the cash, a request above it reverts with the redeem
+    /// @notice Case 4: the ALPHA exit is not capped at the cash, a request above it reverts with the redeem
     ///         error code (on the base it does not revert and reports the code as an amount)
     function test_alphaExitAboveCashRevertsWithErrorCode() public {
         _setCash(3_000e6);
@@ -276,8 +276,8 @@ contract MoonwellSupplyFuseInstantWithdrawCashForkTest is Test {
         enter[0] = FuseAction({
             fuse: _moonwellFuse,
             data: abi.encodeWithSignature(
-                "enter((address,uint256))",
-                MoonwellSupplyFuseEnterData({asset: _USDC, amount: moonwellAmount_})
+                "enter((address,uint256,uint256))",
+                MoonwellSupplyFuseEnterData({asset: _USDC, amount: moonwellAmount_, minMTokenAmountOut: 0})
             )
         });
         enter[1] = FuseAction({

@@ -452,7 +452,19 @@ library IporFusionMarkets {
     ///      and appears nowhere in NAV, see contracts/fuses/hyperlend/README.md.
     uint256 public constant HYPERLEND = 63;
 
-    // Market ID 64 is reserved for Venus core pool (IL-9833).
+    /// @dev Venus core pool on BNB Chain (a Compound V2 fork), comptroller 0xfD36E2c2a6789Db23113685031d7F16329158384.
+    /// @dev Substrates are core pool vToken addresses as bytes32 (PlasmaVaultConfigLib).
+    /// @dev Fuses of the family: the Moonwell family (contracts/fuses/moonwell) redeployed with this market id:
+    ///      MoonwellSupplyFuse, MoonwellBorrowFuse, MoonwellEnableMarketFuse (constructors take the Venus comptroller
+    ///      and the minimum health factor, IL-9860) and MoonwellBalanceFuse. There is no Venus-specific code; contract, event
+    ///      and error names keep the Moonwell prefix.
+    /// @dev vBNB (0xA07c5b74C9B40447a954e1466938b865b6BBea36) must never be granted: it has no underlying(), one such
+    ///      substrate breaks the vToken lookup (listed first) or the valuation refresh (listed last) for every asset,
+    ///      and the vault cannot receive native BNB. Use vWBNB (0x6bCa74586218dB34cdB402295796b79663d816e9) instead.
+    /// @dev Every granted vToken needs a price source for its underlying in the price middleware before it is granted.
+    /// @dev A vault that uses Venus needs the dependency edge VENUS_CORE (64) -> ERC20_VAULT_BALANCE (7) and
+    ///      non-underlying tokens granted in market 7, see contracts/fuses/moonwell/README.md.
+    uint256 public constant VENUS_CORE = 64;
 
     /// @dev Lista Lending market: supply, collateral, borrow and balance fuses on Lista's Moolah lending markets
     ///      (a Morpho Blue fork on BNB Chain, core 0x8F73b65B4caAf64FBA2aF91cC5D4a2A1318E5D8C).
@@ -487,6 +499,26 @@ library IporFusionMarkets {
     /// @dev Callback: register CallbackHandlerMoolah through updateCallbackHandler(handler, Moolah, 0x13a1a562),
     ///      the selector of onMoolahFlashLoan(uint256,bytes)
     uint256 public constant LISTA_LENDING_FLASH_LOAN = 66;
+
+    // Market IDs 67 to 69 are reserved.
+
+    /// @dev Valdora market: deposits into Valdora vaults (ERC20 share vaults with asynchronous redemption), redemption
+    ///      requests, cancellation and claim of the payout. The whole position is held by a per-vault ValdoraExecutor
+    ///      contract, never by the Plasma Vault itself.
+    /// @dev Substrate type: substrate-as-asset, the address of a Valdora vault as bytes32 (PlasmaVaultConfigLib).
+    ///      Every action reads the substrate first and only then calls the Valdora vault.
+    /// @dev Fuses of the family (contracts/fuses/valdora): ValdoraSupplyFuse (enter = deposit, exit = redemption request,
+    ///      cancel = cancel a request), ValdoraClaimFuse (enter = move the payout from the executor to the Plasma Vault,
+    ///      deployExecutor) and ValdoraBalanceFuse (read-only valuation).
+    /// @dev Balance fuse: for every granted Valdora vault the sum of executor shares converted with assetForShares, the
+    ///      recorded asset amount of the pending redemption requests of the executor and the executor balance of the
+    ///      vault asset, converted to USD via the price oracle middleware. A missing price for a non-zero position
+    ///      reverts the refresh.
+    /// @dev Dependence graph: when the Valdora asset is not the vault underlying asset, add a dependency edge
+    ///      VALDORA (70) -> ERC20_VAULT_BALANCE (7), because the claim moves the asset to the Plasma Vault and the ERC20
+    ///      balance must be re-evaluated in the same execute.
+    /// @dev Instant withdraw: not supported.
+    uint256 public constant VALDORA = 70;
 
     /// @dev Market 1 for ERC4626 Vault
     uint256 public constant ERC4626_0001 = 100_001;

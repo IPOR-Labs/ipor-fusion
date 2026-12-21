@@ -12,5 +12,12 @@ interface MErc20 {
     function borrow(uint256 borrowAmount) external returns (uint256);
     function repayBorrow(uint256 repayAmount) external returns (uint256);
     function borrowBalanceStored(address account) external returns (uint256);
+    function borrowBalanceCurrent(address account) external returns (uint256);
+
+    /// @notice Accrues interest of the market up to the current block and returns the exchange rate
+    function exchangeRateCurrent() external returns (uint256);
     function balanceOf(address account) external returns (uint256);
+
+    /// @notice The comptroller of the venue this market belongs to
+    function comptroller() external view returns (address);
 }

@@ -254,7 +254,7 @@ contract ContextManagerPlasmaVaultTest is Test, ContextManagerInitSetup {
             fuse: address(_moonwellAddresses.suppluFuse),
             data: abi.encodeWithSelector(
                 MoonwellSupplyFuse.enter.selector,
-                MoonwellSupplyFuseEnterData({asset: _UNDERLYING_TOKEN, amount: supplyAmount})
+                MoonwellSupplyFuseEnterData({asset: _UNDERLYING_TOKEN, amount: supplyAmount, minMTokenAmountOut: 0})
             )
         });
 
