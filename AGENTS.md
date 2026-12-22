@@ -112,7 +112,11 @@ grep -rL -e createSelectFork -e createFork --include='*.t.sol' test
 
 - Compiler: `pragma solidity 0.8.30;` (exact, no caret). EVM `cancun` in every profile, including `arbitrum`
   (byte-identical CREATE2/CREATE3 artifacts across chains depend on it).
-- License header: `// SPDX-License-Identifier: BUSL-1.1` for `contracts/`. Tests usually use `UNLICENSED`.
+- License header: new fuses (every new Solidity file under `contracts/fuses/`) carry
+  `// SPDX-License-Identifier: GPL-2.0-or-later`. Other files under `contracts/` (vault, factories, managers,
+  libraries, price oracle) carry `// SPDX-License-Identifier: BUSL-1.1`. Do not change the header of an existing
+  file unless the task asks for it, and keep the original header on files copied from another project. Tests
+  usually use `UNLICENSED`.
 - Imports: named imports with relative paths (`import {IFuseCommon} from "../IFuseCommon.sol";`). Remappings live
   in `foundry.toml`.
 - Naming: function parameters end with `_` (`marketId_`). Immutables and constants are `UPPER_CASE`
