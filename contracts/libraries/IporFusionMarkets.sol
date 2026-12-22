@@ -320,44 +320,46 @@ library IporFusionMarkets {
 
     /// @dev Polygon sPOL unstake market (Ethereum mainnet) — values POL pending in the sPOLController
     ///      unstake cooldown queue (~80 checkpoints / ~3 days, driven by the Polygon StakeManager).
-    /// @dev Market ID is intentionally out of sequence: both mainnet fuses were deployed with
+    /// @dev Market ID is intentionally out of sequence: the mainnet fuses were deployed with
     ///      MARKET_ID = 424243 (0x67933) baked in as an immutable, so this constant must match the deployments.
-    /// @dev Fuses (Ethereum mainnet deployments):
-    ///      - SPOLUnstakeFuse (enter = sellSPOL, exit = withdrawPOL): 0xF7379E4D945B2CAA89630d4F81a7A3863629Fd02
-    ///      - SPOLBalanceFuse (balance fuse of this market):          0x69A206f638019e3a419CF3408991df9E87538949
+    /// @dev Fuses (Ethereum mainnet deployments, v3 executor generation):
+    ///      - SPOLUnstakeFuse (enter = sellSPOL, exit = withdrawPOL, sweep): 0x1faffa606D0674728Cf20763b94F99A1156C61cc
+    ///      - SPOLBalanceFuse (balance fuse of this market):                0x2170717E80999f8D2F8168282c419bB1D8Bc7faa
+    ///      - ReadSPOLUnstakeExecutor (keeper lens, not a fuse):            0x830Fcaf08fA48D9270355Ddc836A4CCf20900916
+    /// @dev SUPERSEDED, do NOT wire: v2 SPOLUnstakeFuse 0xF7379E4D945B2CAA89630d4F81a7A3863629Fd02 and
+    ///      v1 SPOLBalanceFuse 0x69A206f638019e3a419CF3408991df9E87538949. With the vault itself as the
+    ///      controller-side user, a permissionless withdrawPOL(vault) lands POL in the vault wallet outside
+    ///      execute() while this market still reports the claim as pending, which double-counts it in totalAssets.
     /// @dev External protocol (github.com/0xPolygon/sPOL-contracts, Ethereum mainnet):
     ///      - sPOLController (substrate of this market):                0xEaadA411F2600570796c341552b9869DA708a28B
     ///      - sPOL token:                                               0x3B790d651e950497c7723D47B24E6f61534f7969
     ///      - POL token:                                                0x455e53CBB86018Ac2B8092FdCd39d8444aFFC3F6
     ///      - Polygon StakeManagerProxy (epoch / withdrawalDelay = 80): 0x5e3Ef299fDDf15eAa0432E6e66473ace8c13D908
     /// @dev Substrate type: address
-    /// @dev Substrate values: sPOLController addresses the vault is allowed to unstake through
-    /// @dev Balance fuse semantics: sums ALL open unstake nonces of the vault on the controller
-    ///      (in-cooldown + matured-but-unclaimed, via controller.getUserOpenNonces(vault)), priced with
-    ///      PriceOracleMiddleware using controller.polToken(). Queued amounts are FIXED at sellSPOL time
-    ///      (convertSPOLtoPOL at the sell-time rate) — later exchange-rate changes do not reprice the queue.
+    /// @dev Substrate values: the single sPOLController the vault may unstake through (SPOLBalanceFuse
+    ///      reverts with SPOLBalanceFuseMultipleSubstratesNotSupported if more than one is granted)
+    /// @dev Executor model: SPOLUnstakeFuse routes sellSPOL / withdrawPOL through a per-vault
+    ///      SPOLUnstakeExecutor (onlyPlasmaVault, deployed lazily on the first enter, address kept in the
+    ///      vault-local ERC-7201 slot "io.ipor.spolUnstake.Executor"). The executor, not the vault, is
+    ///      msg.sender on the controller, so it owns the unstake queue.
+    /// @dev Balance fuse semantics: sums the executor's open unstake nonces on the controller (in-cooldown +
+    ///      matured-but-unclaimed, via controller.getUserOpenNonces(executor)) plus any POL already held by
+    ///      the executor, priced with PriceOracleMiddleware using controller.polToken(). Queued amounts are
+    ///      POL-denominated and FIXED at sellSPOL time (convertSPOLtoPOL at the sell-time rate).
     /// @dev Required configuration:
     ///      - SPOLBalanceFuse as the balance fuse of this market, sPOLController granted as substrate;
     ///      - sPOL granted as substrate of ERC20_VAULT_BALANCE (the vault wallet holds sPOL before unstaking);
-    ///      - dependency graph: this market -> ERC20_VAULT_BALANCE (enter burns wallet sPOL and creates the
-    ///        pending claim atomically, so both markets must re-evaluate in the same execute);
+    ///      - dependency graph: this market -> ERC20_VAULT_BALANCE (enter moves wallet sPOL into the pending
+    ///        queue and exit/sweep move POL back to the wallet, so both markets must re-evaluate together);
     ///      - POL and sPOL price sources configured in the vault's PriceOracleMiddleware.
-    /// @dev Exit semantics: the controller reverts with NoOpenNonces(vault) on an empty queue and with
-    ///      NoNoncesReady(vault) when nothing has matured — call SPOLUnstakeFuse.exit only when a claim is
-    ///      known to be withdrawable. Claims are FIFO and stop at the first non-matured nonce.
-    /// @dev SECURITY — permissionless claim / stale-balance window: sPOLController.withdrawPOL(address) is
-    ///      callable by ANYONE on behalf of the vault (POL always goes to the vault, never the caller),
-    ///      bypassing SPOLUnstakeFuse.exit. Such a claim moves POL into the vault wallet (counted in
-    ///      totalAssets immediately) while this market keeps reporting the already-paid claim until
-    ///      updateMarketsBalances([SPOL_UNSTAKE]) runs — during that window totalAssets and the share price
-    ///      are INFLATED by the full claimed amount, so depositors overpay and redeemers extract value from
-    ///      the remaining holders. Because the trigger is permissionless, the vault cannot control when the
-    ///      window opens. REQUIRED mitigation on production vaults: UpdateBalancesPreHook wired to the
-    ///      deposit/mint/withdraw/redeem selectors so balances are refreshed before any share pricing;
-    ///      additionally the protocol keeper should pair withdrawPOL claims with updateMarketsBalances in
-    ///      the same transaction bundle. On vaults created from a PlasmaVault implementation that predates
-    ///      IL-8310, this mitigation makes ContextManager-relayed deposit/mint/withdraw/redeem revert for
-    ///      callers without UPDATE_MARKETS_BALANCES_ROLE (see UpdateBalancesPreHook).
+    /// @dev Exit semantics: exit calls withdrawPOL through the executor and forwards only the freshly
+    ///      claimed POL delta to the vault. The controller reverts with NoOpenNonces / NoNoncesReady when
+    ///      the queue is empty or nothing has matured, and those reverts bubble up. Claims are FIFO and stop
+    ///      at the first non-matured nonce.
+    /// @dev Third-party claims: sPOLController.withdrawPOL(address) is permissionless. A claim made for the
+    ///      executor parks the POL on the executor, where SPOLBalanceFuse still counts it, so totalAssets
+    ///      stays unchanged. The sweep action moves that POL (or any token donated to the executor)
+    ///      into the vault wallet.
     uint256 public constant SPOL_UNSTAKE = 424_243;
 
     /// @dev Crosschain market - a PlasmaVault deploys capital into PlasmaVaults on remote chains via a
