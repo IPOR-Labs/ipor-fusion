@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BUSL-1.1
+// SPDX-License-Identifier: BUSL-1.1 OR GPL-2.0-or-later
 pragma solidity 0.8.30;
 
 /// @title Fuses storage library responsible for managing storage fuses in the Plasma Vault
